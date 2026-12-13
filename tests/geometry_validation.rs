@@ -268,3 +268,223 @@ fn detects_containment_and_accepts_clearance_inside_a_concavity() {
         "insufficient_clearance"
     );
 }
+
+// ---------- Broad-phase (uniform grid) ----------
+
+use gltech_rust_check::validate::{BroadPhase, inspect_internal_with};
+
+/// Small deterministic generator so the randomized comparisons are reproducible.
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> f64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+fn mixed_instance() -> Instance {
+    input(
+        r#"{"L": 1000, "W": 500, "pieces": [
+            {"id": "square", "quantity": 1, "vertices": [[0,0],[10,0],[10,10],[0,10]]},
+            {"id": "ell", "quantity": 1, "vertices": [[0,0],[12,0],[12,3],[3,3],[3,12],[0,12]]},
+            {"id": "disc", "quantity": 1, "radius": 4}
+        ]}"#,
+    )
+}
+
+fn report_text(instance: &Instance, solution: &Solution, mode: BroadPhase) -> String {
+    let report = inspect_internal_with(instance, solution, mode);
+    serde_json::to_string(&json!({
+        "diagnostics": report.diagnostics,
+        "error": report.result.as_ref().err(),
+    }))
+    .unwrap()
+}
+
+#[test]
+fn grid_matches_bruteforce_on_random_layouts() {
+    let instance = mixed_instance();
+    let mut saw_valid = false;
+    let mut saw_invalid = false;
+    for seed in 0..24_u64 {
+        let mut random = Lcg(seed + 1);
+        // Small regions give dense, colliding layouts; large ones are mostly valid.
+        let region = 120.0 + 40.0 * seed as f64;
+        let sets = (0..(40 + seed * 6) as usize)
+            .map(|_| PlacedSet {
+                placements: ["square", "ell", "disc"]
+                    .into_iter()
+                    .map(|id| Placement {
+                        piece_id: id.to_owned(),
+                        rotation_deg: random.next() * 360.0,
+                        translation_mm: [
+                            20.0 + random.next() * region.min(950.0),
+                            20.0 + random.next() * (region * 0.5).min(450.0),
+                        ],
+                    })
+                    .collect(),
+            })
+            .collect();
+        let solution = Solution { sets };
+        let grid = report_text(&instance, &solution, BroadPhase::Grid);
+        let brute = report_text(&instance, &solution, BroadPhase::BruteForce);
+        assert_eq!(grid, brute, "seed {seed}");
+        if validate(&instance, &solution).is_ok() {
+            saw_valid = true;
+        } else {
+            saw_invalid = true;
+        }
+    }
+    assert!(saw_invalid);
+    let _ = saw_valid; // Dense random layouts are rarely valid; equality above is the check.
+}
+
+#[test]
+fn grid_agrees_with_bruteforce_on_valid_sparse_layouts() {
+    let instance = mixed_instance();
+    let sets = (0..30)
+        .map(|index| {
+            let x = 30.0 + (index % 10) as f64 * 90.0;
+            let y = 30.0 + (index / 10) as f64 * 100.0;
+            PlacedSet {
+                placements: vec![
+                    placement("square", [x, y]),
+                    placement("ell", [x + 20.0, y]),
+                    placement("disc", [x + 60.0, y + 8.0]),
+                ],
+            }
+        })
+        .collect();
+    let solution = Solution { sets };
+    assert!(validate(&instance, &solution).is_ok());
+    assert_eq!(
+        report_text(&instance, &solution, BroadPhase::Grid),
+        report_text(&instance, &solution, BroadPhase::BruteForce)
+    );
+}
+
+#[test]
+fn grid_keeps_pairs_across_cell_boundaries_at_the_gap() {
+    let instance = input(
+        r#"{"L": 1000, "W": 500, "pieces": [
+            {"id": "a", "quantity": 2, "vertices": [[0,0],[10,0],[10,10],[0,10]]}]}"#,
+    );
+    let layout = |gap: f64| Solution {
+        sets: vec![PlacedSet {
+            placements: vec![
+                placement("a", [89.0, 0.0]),
+                placement("a", [99.0 + gap, 0.0]),
+            ],
+        }],
+    };
+    for mode in [BroadPhase::Grid, BroadPhase::BruteForce] {
+        let ok = inspect_internal_with(&instance, &layout(1.0), mode);
+        assert!(ok.result.is_ok(), "{mode:?}");
+        let ok = inspect_internal_with(&instance, &layout(1.0 + 1e-3), mode);
+        assert!(ok.result.is_ok(), "{mode:?}");
+        let bad = inspect_internal_with(&instance, &layout(1.0 - 2e-6), mode);
+        assert_eq!(bad.result.unwrap_err().code, "insufficient_clearance");
+        let touching = inspect_internal_with(&instance, &layout(0.0), mode);
+        assert_eq!(touching.result.unwrap_err().code, "intersection");
+    }
+}
+
+#[test]
+fn grid_handles_oversized_and_far_away_pieces() {
+    let instance = input(
+        r#"{"L": 20000, "W": 20000, "pieces": [
+            {"id": "big", "quantity": 1, "vertices": [[0,0],[10000,0],[10000,10000],[0,10000]]},
+            {"id": "small", "quantity": 1, "vertices": [[0,0],[5,0],[5,5],[0,5]]}]}"#,
+    );
+    // The big square spans 100 x 100 cells, above the per-piece cell limit.
+    let inside = Solution {
+        sets: vec![PlacedSet {
+            placements: vec![
+                placement("big", [0.0, 0.0]),
+                placement("small", [5000.0, 5000.0]),
+            ],
+        }],
+    };
+    let outside = Solution {
+        sets: vec![PlacedSet {
+            placements: vec![
+                placement("big", [0.0, 0.0]),
+                placement("small", [10_500.0, 10_500.0]),
+            ],
+        }],
+    };
+    for mode in [BroadPhase::Grid, BroadPhase::BruteForce] {
+        let error = inspect_internal_with(&instance, &inside, mode)
+            .result
+            .unwrap_err();
+        assert_eq!(error.code, "intersection", "{mode:?}");
+        assert!(
+            inspect_internal_with(&instance, &outside, mode)
+                .result
+                .is_ok()
+        );
+    }
+
+    let far = Solution {
+        sets: vec![PlacedSet {
+            placements: vec![
+                placement("big", [0.0, 0.0]),
+                placement("small", [1.0e12, 1.0e12]),
+            ],
+        }],
+    };
+    for mode in [BroadPhase::Grid, BroadPhase::BruteForce] {
+        let report = inspect_internal_with(&instance, &far, mode);
+        assert_eq!(report.result.unwrap_err().code, "out_of_bounds");
+    }
+}
+
+#[test]
+fn grid_reports_pairs_spanning_many_cells_once() {
+    let instance = input(
+        r#"{"L": 1000, "W": 500, "pieces": [
+            {"id": "bar", "quantity": 2, "vertices": [[0,0],[800,0],[800,5],[0,5]]}]}"#,
+    );
+    let solution = Solution {
+        sets: vec![PlacedSet {
+            placements: vec![
+                placement("bar", [10.0, 100.0]),
+                placement("bar", [10.0, 103.0]),
+            ],
+        }],
+    };
+    for mode in [BroadPhase::Grid, BroadPhase::BruteForce] {
+        let report = inspect_internal_with(&instance, &solution, mode);
+        let error = report.result.unwrap_err();
+        assert_eq!(error.code, "intersection");
+        assert_eq!(report.diagnostics.implicated_sets.len(), 1);
+    }
+}
+
+#[test]
+fn violations_serialize_stable_codes_and_both_locations() {
+    let instance = input(
+        r#"{"L": 100, "W": 100, "pieces": [
+            {"id": "a", "quantity": 1, "vertices": [[0,0],[10,0],[10,10],[0,10]]}]}"#,
+    );
+    let solution = Solution {
+        sets: vec![
+            PlacedSet {
+                placements: vec![placement("a", [0.0, 0.0])],
+            },
+            PlacedSet {
+                placements: vec![placement("a", [10.5, 0.0])],
+            },
+        ],
+    };
+    let error = validate(&instance, &solution).unwrap_err();
+    let value = serde_json::to_value(&error).unwrap();
+    assert_eq!(value["code"], "insufficient_clearance");
+    assert_eq!(value["location"]["set_index"], 0);
+    assert_eq!(value["other"]["set_index"], 1);
+    assert!(value.get("measured").is_none());
+}

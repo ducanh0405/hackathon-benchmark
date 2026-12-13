@@ -7,8 +7,10 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gltech_rust_check::bench::{self, BenchConfig, BenchOptions};
 use gltech_rust_check::contest_io::{ExportError, export_official, read_official};
-use gltech_rust_check::contest_rules::{self, Profile};
-use gltech_rust_check::evaluate::{Metrics, PenaltyScore, evaluate, penalty_score};
+use gltech_rust_check::contest_rules::{self, Profile, ScoringMode};
+use gltech_rust_check::evaluate::{
+    Metrics, PenaltyScore, ScoreOutcome, evaluate, penalty_score, score_report,
+};
 use gltech_rust_check::input::{read_instance_with_profile, read_solution};
 use gltech_rust_check::solver;
 use gltech_rust_check::validate::{SetDiagnostics, inspect_internal, inspect_official};
@@ -92,6 +94,23 @@ impl From<CliProfile> for Profile {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum CliScoring {
+    /// Any violation scores the whole test as invalid (default).
+    Strict,
+    /// Diagnostic only: count sets without detected violations.
+    DropInvalid,
+}
+
+impl From<CliScoring> for ScoringMode {
+    fn from(value: CliScoring) -> Self {
+        match value {
+            CliScoring::Strict => Self::StrictAllOrNothing,
+            CliScoring::DropInvalid => Self::DropInvalidSets,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum LayoutFormat {
     Internal,
     Official,
@@ -105,6 +124,9 @@ struct LayoutArgs {
     profile: CliProfile,
     #[arg(long, value_enum, default_value = "internal")]
     format: LayoutFormat,
+    /// How `evaluate` scores a layout with violations.
+    #[arg(long, value_enum, default_value = "strict")]
+    scoring_mode: CliScoring,
 }
 
 #[derive(Args)]
@@ -157,6 +179,8 @@ struct InvalidReport<'a, E> {
     set_diagnostics: Option<&'a SetDiagnostics>,
     #[serde(skip_serializing_if = "Option::is_none")]
     score: Option<PenaltyScore>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scoring: Option<ScoreOutcome>,
 }
 
 fn main() -> ExitCode {
@@ -263,10 +287,15 @@ fn check_layout(args: &LayoutArgs, score: bool) -> Result<ExitCode, Box<dyn Erro
                 error,
                 set_diagnostics: None,
                 score: score.then(|| penalty_score(&instance)),
+                scoring: None,
             })?;
             return Ok(ExitCode::FAILURE);
         }
     };
+    let mode = ScoringMode::from(args.scoring_mode);
+    let scoring = (score && mode != ScoringMode::StrictAllOrNothing && report.result.is_err())
+        .then(|| score_report(&instance, &report, mode).ok())
+        .flatten();
     match report.result {
         Ok(layout) => {
             if score {
@@ -293,6 +322,7 @@ fn check_layout(args: &LayoutArgs, score: bool) -> Result<ExitCode, Box<dyn Erro
                 error,
                 set_diagnostics: Some(&report.diagnostics),
                 score: score.then(|| penalty_score(&instance)),
+                scoring,
             })?;
             Ok(ExitCode::FAILURE)
         }

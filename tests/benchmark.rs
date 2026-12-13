@@ -92,6 +92,12 @@ struct Row {
     incumbent_complete_sets: Option<usize>,
     error_code: Option<String>,
     error_message: Option<String>,
+    first_valid_ms: Option<f64>,
+    incumbent_found_ms: Option<f64>,
+    overrun_ms: Option<f64>,
+    late_valid: Option<bool>,
+    late_complete_sets: Option<usize>,
+    late_waste_area_mm2: Option<f64>,
 }
 
 fn rows(path: &Path) -> Vec<Row> {
@@ -410,4 +416,162 @@ fn invalid_configuration_does_not_create_or_overwrite_a_report() {
             .contains("create CSV")
     );
     assert_eq!(fs::read_to_string(&config.input).unwrap(), INPUT);
+}
+
+// ---------- Soft deadline, anytime context and summary statistics ----------
+
+use gltech_rust_check::solver::{OfferOutcome, SolveContext};
+
+/// Sleeps past the deadline, then returns a valid layout. The deadline is soft.
+struct SleepySolver;
+
+impl Solver for SleepySolver {
+    fn solve(&mut self, _: &Instance, _: SolveOptions) -> Result<Solution, SolveError> {
+        std::thread::sleep(Duration::from_millis(150));
+        Ok(parse_solution(Path::new("solution.json"), SOLUTION).unwrap())
+    }
+}
+
+#[test]
+fn soft_deadline_overrun_is_timeout_but_late_result_is_recorded() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("input.json");
+    fs::write(&input, INPUT).unwrap();
+    let mut config = config(temp.path(), &input, &["sleepy"]);
+    config.time_limit_ms = 60;
+    let mut registry = Registry::default();
+    registry
+        .register("sleepy", || Box::new(SleepySolver))
+        .unwrap();
+    let summary = run(&config, &registry).unwrap();
+    let row = &rows(&config.output)[0];
+    assert_eq!(row.status, "timeout");
+    assert!(row.overrun_ms.unwrap() > 50.0);
+    assert_eq!(row.complete_sets, None);
+    assert_eq!(row.score_waste_area_mm2, Some(200.0));
+    assert_eq!(row.late_valid, Some(true));
+    assert_eq!(row.late_complete_sets, Some(1));
+    assert_eq!(row.late_waste_area_mm2, Some(189.0));
+    // Late results never reach the official totals.
+    let solver = &summary.solvers["sleepy"];
+    assert_eq!(solver.total_waste_area_mm2, Some(200.0));
+    assert_eq!(solver.total_complete_sets, 0);
+    assert_eq!(solver.mean_utilization_ratio, Some(0.0));
+    assert_eq!(solver.overrun_runs, 1);
+}
+
+#[test]
+fn soft_deadline_on_time_has_zero_overrun_and_no_late_columns() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("input.json");
+    fs::write(&input, INPUT).unwrap();
+    let config = config(temp.path(), &input, &["fixture"]);
+    let mut registry = Registry::default();
+    registry
+        .register("fixture", || Box::new(FixtureSolver))
+        .unwrap();
+    run(&config, &registry).unwrap();
+    let row = &rows(&config.output)[0];
+    assert_eq!(row.status, "ok");
+    assert_eq!(row.overrun_ms, Some(0.0));
+    assert_eq!(row.late_valid, None);
+    assert_eq!(row.late_complete_sets, None);
+    assert_eq!(row.late_waste_area_mm2, None);
+    assert!(row.first_valid_ms.is_some());
+    assert!(row.incumbent_found_ms.is_some());
+}
+
+#[test]
+fn bench_summary_reports_sets_coverage_time_stats_and_ranking() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("input.json");
+    fs::write(&input, INPUT).unwrap();
+    let config = config(temp.path(), &input, &["all"]);
+    let mut registry = Registry::default();
+    registry
+        .register("a-fixture", || Box::new(FixtureSolver))
+        .unwrap();
+    registry
+        .register("b-empty", || Box::new(OtherSolver("empty")))
+        .unwrap();
+    let summary = run(&config, &registry).unwrap();
+    let fixture = &summary.solvers["a-fixture"];
+    assert_eq!(fixture.total_complete_sets, 1);
+    assert_eq!(fixture.mean_utilization_ratio, Some(11.0 / 200.0));
+    assert!(fixture.solve_ms_mean.is_some());
+    assert!(fixture.solve_ms_median.is_some());
+    assert!(fixture.solve_ms_max.unwrap() >= fixture.solve_ms_median.unwrap());
+    let empty = &summary.solvers["b-empty"];
+    assert_eq!(empty.total_complete_sets, 0);
+    assert_eq!(empty.mean_utilization_ratio, Some(0.0));
+
+    let ranking: Vec<_> = summary
+        .ranking
+        .iter()
+        .map(|entry| {
+            (
+                entry.rank,
+                entry.solver.as_str(),
+                entry.total_waste_area_mm2,
+            )
+        })
+        .collect();
+    assert_eq!(ranking, [(1, "a-fixture", 189.0), (2, "b-empty", 200.0)]);
+}
+
+#[test]
+fn context_should_stop_flips_at_the_soft_deadline() {
+    let context = SolveContext::new(Instant::now() + Duration::from_millis(40));
+    assert!(!context.should_stop());
+    assert!(context.time_left() > Duration::ZERO);
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(context.should_stop());
+    assert_eq!(context.time_left(), Duration::ZERO);
+}
+
+#[test]
+fn context_keeps_best_valid_and_first_valid_ms() {
+    let instance = read_instance_with_profile(
+        &{
+            let temp = std::env::temp_dir().join(format!("ctx-{}.json", std::process::id()));
+            fs::write(&temp, INPUT).unwrap();
+            temp
+        },
+        Profile::Generic,
+    )
+    .unwrap();
+    let context = SolveContext::new(Instant::now() + Duration::from_secs(5));
+    assert!(context.snapshot().first_valid_ms.is_none());
+
+    let mut broken = parse_solution(Path::new("solution.json"), SOLUTION).unwrap();
+    broken.sets[0].placements.pop();
+    assert!(matches!(
+        context.offer(&instance, &broken),
+        OfferOutcome::Invalid(_)
+    ));
+    assert!(context.snapshot().best.is_none());
+
+    let one = parse_solution(Path::new("solution.json"), SOLUTION).unwrap();
+    assert_eq!(
+        context.offer(&instance, &one),
+        OfferOutcome::Accepted { complete_sets: 1 }
+    );
+    let first = context.snapshot().first_valid_ms.unwrap();
+    assert_eq!(context.offer(&instance, &one), OfferOutcome::NotBetter);
+
+    let mut two = one.clone();
+    let mut second = one.sets[0].clone();
+    for placement in &mut second.placements {
+        placement.translation_mm[1] += 5.0;
+    }
+    two.sets.push(second);
+    assert_eq!(
+        context.offer(&instance, &two),
+        OfferOutcome::Accepted { complete_sets: 2 }
+    );
+    assert_eq!(context.offer(&instance, &one), OfferOutcome::NotBetter);
+
+    let snapshot = context.snapshot();
+    assert_eq!(snapshot.first_valid_ms, Some(first));
+    assert_eq!(snapshot.best.unwrap().complete_sets, 2);
 }

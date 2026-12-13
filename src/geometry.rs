@@ -303,14 +303,31 @@ fn mean(vertices: &[Point]) -> Point {
     })
 }
 
-/// Ordered least-squares fit constrained to a proper rotation, with maximum point residual.
-pub(crate) fn fit_polygon(
+#[derive(Debug)]
+pub(crate) enum FitError {
+    VertexCount,
+    NonFinite,
+    Degenerate,
+    Residual(f64),
+}
+
+#[derive(Debug)]
+pub(crate) struct RigidFit {
+    pub vertices: Vec<Point>,
+}
+
+/// Fits one SO(2) rotation plus translation to all submitted vertices and checks that the
+/// largest per-vertex residual is at most `epsilon`.
+pub(crate) fn fit_rigid(
     polygon: &Polygon,
     submitted: &[Point],
     epsilon: f64,
-) -> Option<Vec<Point>> {
-    if submitted.len() != polygon.vertices().len() || !submitted.iter().copied().all(finite_point) {
-        return None;
+) -> Result<RigidFit, FitError> {
+    if submitted.len() != polygon.vertices().len() {
+        return Err(FitError::VertexCount);
+    }
+    if !submitted.iter().copied().all(finite_point) {
+        return Err(FitError::NonFinite);
     }
     let source: Vec<_> = polygon
         .vertices()
@@ -333,24 +350,109 @@ pub(crate) fn fit_polygon(
             (dot + px * qx + py * qy, cross + px * qy - py * qx)
         });
     if !dot.is_finite() || !cross.is_finite() {
-        return None;
+        return Err(FitError::NonFinite);
+    }
+    if dot == 0.0 && cross == 0.0 {
+        return Err(FitError::Degenerate);
     }
     let (sin, cos) = cross.atan2(dot).sin_cos();
-    let fitted: Vec<_> = source
+    let mut max_residual = 0.0_f64;
+    let mut vertices = Vec::with_capacity(source.len());
+    for (&p, &q) in source.iter().zip(&target) {
+        let [rx, ry] = rotate(subtract(p, source_mean), sin, cos);
+        let point = [rx + target_mean[0], ry + target_mean[1]];
+        let [dx, dy] = subtract(point, q);
+        let world = [point[0] + target_anchor[0], point[1] + target_anchor[1]];
+        let residual = dx.hypot(dy);
+        if !residual.is_finite() || !finite_point(world) {
+            return Err(FitError::NonFinite);
+        }
+        max_residual = max_residual.max(residual);
+        vertices.push(world);
+    }
+    if max_residual > epsilon {
+        return Err(FitError::Residual(max_residual));
+    }
+    Ok(RigidFit { vertices })
+}
+
+/// Whether a placed shape's bounds lie within the sheet, allowing `epsilon` of slack.
+pub(crate) fn within_sheet(bounds: Bounds, length: f64, width: f64, epsilon: f64) -> bool {
+    !(bounds.min[0] < -epsilon
+        || bounds.min[1] < -epsilon
+        || bounds.max[0] - length > epsilon
+        || bounds.max[1] - width > epsilon)
+}
+
+/// All index pairs `i < j`: the reference implementation for the grid.
+pub(crate) fn all_pairs(count: usize) -> Vec<(usize, usize)> {
+    (0..count)
+        .flat_map(|i| (i + 1..count).map(move |j| (i, j)))
+        .collect()
+}
+
+/// Conservative uniform-grid broad phase. Every pair whose boxes are closer than
+/// `2 * inflate` is returned, sorted, without duplicates. Extra pairs are allowed;
+/// missing pairs are not.
+pub(crate) fn candidate_pairs(
+    boxes: &[Bounds],
+    inflate: f64,
+    cell: f64,
+    max_cells: usize,
+) -> Vec<(usize, usize)> {
+    use std::collections::HashMap;
+
+    let scale = boxes
         .iter()
-        .zip(&target)
-        .map(|(&p, &q)| {
-            let [rx, ry] = rotate(subtract(p, source_mean), sin, cos);
-            let point = [rx + target_mean[0], ry + target_mean[1]];
-            let [dx, dy] = subtract(point, q);
-            let world = [point[0] + target_anchor[0], point[1] + target_anchor[1]];
-            (dx.hypot(dy) <= epsilon && finite_point(world)).then_some(world)
-        })
-        .collect::<Option<_>>()?;
-    Some(
-        fitted
-            .into_iter()
-            .take(polygon.local_vertices().len())
-            .collect(),
-    )
+        .flat_map(|b| b.min.into_iter().chain(b.max))
+        .map(f64::abs)
+        .fold(0.0, f64::max);
+    let inflate = inflate + 8.0 * f64::EPSILON * scale;
+    let index = |value: f64| (value / cell).floor() as i64;
+
+    let mut ranges = Vec::with_capacity(boxes.len());
+    let mut grid = HashMap::<(i64, i64), Vec<usize>>::new();
+    let mut oversized = Vec::new();
+    for (i, bounds) in boxes.iter().enumerate() {
+        let range = (
+            index(bounds.min[0] - inflate),
+            index(bounds.min[1] - inflate),
+            index(bounds.max[0] + inflate),
+            index(bounds.max[1] + inflate),
+        );
+        ranges.push(range);
+        let columns = i128::from(range.2) - i128::from(range.0) + 1;
+        let rows = i128::from(range.3) - i128::from(range.1) + 1;
+        if columns * rows > max_cells as i128 {
+            oversized.push(i);
+            continue;
+        }
+        for x in range.0..=range.2 {
+            for y in range.1..=range.3 {
+                grid.entry((x, y)).or_default().push(i);
+            }
+        }
+    }
+
+    let mut pairs = Vec::new();
+    for (&(x, y), members) in &grid {
+        for (k, &a) in members.iter().enumerate() {
+            for &b in &members[k + 1..] {
+                // Emit only from the smallest cell shared by both boxes.
+                if (x, y) == (ranges[a].0.max(ranges[b].0), ranges[a].1.max(ranges[b].1)) {
+                    pairs.push((a.min(b), a.max(b)));
+                }
+            }
+        }
+    }
+    for &o in &oversized {
+        for j in 0..boxes.len() {
+            if j != o && !(oversized.contains(&j) && j < o) {
+                pairs.push((o.min(j), o.max(j)));
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs
 }

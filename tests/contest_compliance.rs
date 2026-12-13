@@ -617,3 +617,246 @@ fn published_training_dataset() {
         root.display()
     );
 }
+
+// ---------- P0: scoring modes, round trip, rigid fit details, circle thresholds ----------
+
+use gltech_rust_check::contest_io::{
+    RoundtripError, verify_internal_roundtrip, verify_official_roundtrip,
+};
+use gltech_rust_check::contest_rules::ScoringMode;
+use gltech_rust_check::evaluate::score_report;
+use gltech_rust_check::model::{PlacedSet, Placement, Solution};
+
+/// The official mixed example, moved right by `dx` and assigned to `set`.
+fn mixed_set(set: i64, dx: f64) -> Vec<Value> {
+    vec![
+        polygon_placement("R1", set, &rect(dx, 0.0, 60.0, 80.0)),
+        polygon_placement(
+            "R1",
+            set,
+            &[
+                [dx + 180.0, 0.0],
+                [dx + 180.0, 60.0],
+                [dx + 100.0, 60.0],
+                [dx + 100.0, 0.0],
+            ],
+        ),
+        circle_placement("C1", set, [dx + 260.0, 50.0]),
+    ]
+}
+
+fn score(
+    instance: &Instance,
+    placements: &[Value],
+    mode: ScoringMode,
+) -> gltech_rust_check::evaluate::ScoreOutcome {
+    let report = inspect_official(instance, &submission(placements));
+    score_report(instance, &report, mode).unwrap()
+}
+
+#[test]
+fn strict_scoring_voids_the_whole_test_while_diagnostic_mode_drops_sets() {
+    let instance = parse_input(INPUT);
+    // Set 3 lacks its circle, so only that set is implicated.
+    let mut placements = mixed_set(1, 0.0);
+    placements.extend(mixed_set(2, 400.0));
+    placements.extend(mixed_set(3, 800.0).into_iter().take(2));
+
+    let strict = score(&instance, &placements, ScoringMode::StrictAllOrNothing);
+    assert_eq!(strict.complete_sets, 0);
+    assert_eq!(strict.waste_area_mm2, rules::SHEET_AREA_MM2);
+    assert_eq!(strict.implicated_sets, 1);
+    assert!(!strict.parity_verified);
+
+    let drop = score(&instance, &placements, ScoringMode::DropInvalidSets);
+    assert_eq!(drop.complete_sets, 2);
+    let expected = rules::SHEET_AREA_MM2 - 2.0 * instance.set_area_mm2();
+    assert!((drop.waste_area_mm2 - expected).abs() < 1e-6);
+}
+
+#[test]
+fn cross_set_collision_implicates_both_sets() {
+    let instance = parse_input(INPUT);
+    let mut placements = mixed_set(1, 0.0);
+    placements.extend(mixed_set(2, 400.0));
+    placements.extend(mixed_set(3, 400.0)); // exactly on top of set 2
+    let report = inspect_official(&instance, &submission(&placements));
+    assert_eq!(report.diagnostics.implicated_sets.len(), 2);
+    assert_eq!(report.diagnostics.valid_sets.len(), 1);
+    let drop = score_report(&instance, &report, ScoringMode::DropInvalidSets).unwrap();
+    assert_eq!(drop.complete_sets, 1);
+    let strict = score_report(&instance, &report, ScoringMode::StrictAllOrNothing).unwrap();
+    assert_eq!(strict.complete_sets, 0);
+}
+
+#[test]
+fn scoring_modes_agree_on_empty_valid_and_fully_invalid_submissions() {
+    let instance = parse_input(INPUT);
+    for mode in [
+        ScoringMode::StrictAllOrNothing,
+        ScoringMode::DropInvalidSets,
+    ] {
+        let empty = score(&instance, &[], mode);
+        assert_eq!(
+            (empty.complete_sets, empty.waste_area_mm2),
+            (0, rules::SHEET_AREA_MM2)
+        );
+
+        let valid = score(&instance, &mixed_set(1, 0.0), mode);
+        assert_eq!(valid.complete_sets, 1);
+        assert!((valid.waste_area_mm2 - 8_982_546.018_366_026).abs() < 1e-8);
+
+        let unknown = [polygon_placement("nope", 1, &rect(0.0, 0.0, 1.0, 1.0))];
+        let invalid = score(&instance, &unknown, mode);
+        assert_eq!(
+            (invalid.complete_sets, invalid.waste_area_mm2),
+            (0, rules::SHEET_AREA_MM2)
+        );
+    }
+}
+
+#[test]
+fn official_roundtrip_is_bit_exact_near_the_sheet_end() {
+    let instance = parse_input(
+        &recipe(json!([piece(
+            "P",
+            1,
+            json!([[0, 0], [30, 0], [30, 20], [0, 20]])
+        )]))
+        .to_string(),
+    );
+    let solution = Solution {
+        sets: vec![PlacedSet {
+            placements: vec![Placement {
+                piece_id: "P".to_owned(),
+                rotation_deg: 37.123_456_789,
+                translation_mm: [5_950.123_456_789, 700.987_654_321],
+            }],
+        }],
+    };
+    let report = verify_internal_roundtrip(&instance, &solution).unwrap();
+    assert_eq!(report.placements, 1);
+    assert_eq!(report.metrics.complete_sets, 1);
+    let again = verify_official_roundtrip(
+        &instance,
+        &parse_official(Path::new("x.json"), &report.json).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(again.json, report.json);
+    assert_eq!(
+        again.metrics.waste_area_mm2.to_bits(),
+        report.metrics.waste_area_mm2.to_bits()
+    );
+}
+
+#[test]
+fn roundtrip_rejects_invalid_submissions_before_serializing() {
+    let instance = parse_input(INPUT);
+    let invalid = submission(&[polygon_placement("R1", 1, &rect(0.0, 0.0, 60.0, 80.0))]);
+    assert!(matches!(
+        verify_official_roundtrip(&instance, &invalid),
+        Err(RoundtripError::Invalid(_))
+    ));
+    let valid = submission(&mixed_set(1, 0.0));
+    let report = verify_official_roundtrip(&instance, &valid).unwrap();
+    assert_eq!(report.placements, 3);
+}
+
+#[test]
+fn rigid_fit_failure_reports_residual_and_threshold_by_profile() {
+    let json = recipe(json!([piece(
+        "P",
+        1,
+        json!([[0, 0], [40, 0], [40, 30], [0, 30]])
+    )]))
+    .to_string();
+    let noisy = |profile| {
+        let instance =
+            parse_instance_with_profile(Path::new("noise.json"), &json, profile).unwrap();
+        let output = submission(&[polygon_placement(
+            "P",
+            1,
+            &[
+                [100.0, 100.0],
+                [140.0, 100.0],
+                [140.0, 130.0],
+                [100.0, 130.0 + 0.9e-6],
+            ],
+        )]);
+        validate_official(&instance, &output).map(|layout| layout.complete_sets())
+    };
+    assert!(noisy(Profile::Contest).is_ok());
+    let error = noisy(Profile::Generic).unwrap_err();
+    assert_eq!(error.code, "rigid_fit");
+    assert!(error.measured.unwrap() > error.threshold.unwrap());
+    assert_eq!(error.threshold, Some(1e-9));
+}
+
+#[test]
+fn mirrored_vertex_lists_never_pass_the_proper_rotation_fit() {
+    let instance = parse_input(
+        &recipe(json!([piece(
+            "P",
+            1,
+            json!([[0, 0], [40, 0], [40, 10], [0, 30]])
+        )]))
+        .to_string(),
+    );
+    // Mirror about the y axis, keeping the vertex order.
+    let mirrored = [[100.0, 100.0], [60.0, 100.0], [60.0, 110.0], [100.0, 130.0]];
+    let result = validate_official(
+        &instance,
+        &submission(&[polygon_placement("P", 1, &mirrored)]),
+    );
+    assert_eq!(result.unwrap_err().code, "rigid_fit");
+}
+
+#[test]
+fn circle_gap_thresholds_hold_on_axis_and_diagonal() {
+    let instance =
+        parse_input(&recipe(json!([{"id": "C", "quantity": 2, "radius": 10}])).to_string());
+    let diag = 21.0 / 2.0_f64.sqrt();
+    let cases: [(Point, f64, bool); 6] = [
+        ([21.0, 0.0], 0.0, true),
+        ([21.0, 0.0], -0.5e-6, true),
+        ([21.0, 0.0], -2e-6, false),
+        ([diag, diag], 0.0, true),
+        ([diag, diag], -2e-6, false),
+        ([20.0, 0.0], 0.0, false),
+    ];
+    for (offset, shrink, accepted) in cases {
+        let length = offset[0].hypot(offset[1]);
+        let scale = (length + shrink) / length;
+        let second = [200.0 + offset[0] * scale, 200.0 + offset[1] * scale];
+        let output = submission(&[
+            circle_placement("C", 1, [200.0, 200.0]),
+            circle_placement("C", 1, second),
+        ]);
+        assert_eq!(
+            validate_official(&instance, &output).is_ok(),
+            accepted,
+            "offset {offset:?} shrink {shrink}"
+        );
+    }
+}
+
+#[test]
+fn circle_extent_sets_used_length_and_sheet_boundary() {
+    let instance =
+        parse_input(&recipe(json!([{"id": "C", "quantity": 1, "radius": 10}])).to_string());
+    let at = |x: f64| {
+        validate_official(
+            &instance,
+            &submission(&[circle_placement("C", 1, [x, 750.0])]),
+        )
+    };
+    let layout = at(rules::LENGTH_MM - 10.0).unwrap();
+    assert_eq!(layout.used_length_mm(), rules::LENGTH_MM);
+    assert!(at(rules::LENGTH_MM - 10.0 + 0.5e-6).is_ok());
+    assert_eq!(
+        at(rules::LENGTH_MM - 10.0 + 2e-6).unwrap_err().code,
+        "out_of_bounds"
+    );
+    assert_eq!(at(10.0 - 2e-6).unwrap_err().code, "out_of_bounds");
+    assert!(at(10.0).is_ok());
+}

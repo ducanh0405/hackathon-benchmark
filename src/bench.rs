@@ -11,10 +11,12 @@ use serde::Serialize;
 
 use crate::contest_io::{encode_validated, parse_official};
 use crate::contest_rules::{MAX_WALL_TIME_MS, Profile};
-use crate::evaluate::{Metrics, SCORE_POLICY, WasteTotal, evaluate, penalty_score};
+use crate::evaluate::{
+    Metrics, SCORE_POLICY, WasteTotal, compare_waste_totals, evaluate, penalty_score,
+};
 use crate::input::read_instance_with_profile;
 use crate::model::{Instance, Solution};
-use crate::solver::{Registry, SolveError, SolveOptions, SolverFactory};
+use crate::solver::{Registry, SolveContext, SolveError, SolveOptions, SolverFactory};
 use crate::validate::{ValidationReport, inspect_internal, inspect_official};
 
 pub struct BenchConfig {
@@ -38,6 +40,15 @@ pub struct BenchSummary {
     pub runs: usize,
     pub failed: usize,
     pub solvers: BTreeMap<String, SolverSummary>,
+    /// Solvers ordered by total official WA; totals closer than 0.01 mm² share a rank.
+    pub ranking: Vec<RankEntry>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RankEntry {
+    pub rank: usize,
+    pub solver: String,
+    pub total_waste_area_mm2: f64,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -47,6 +58,21 @@ pub struct SolverSummary {
     pub total_waste_area_mm2: Option<f64>,
     pub strict_valid_rate: f64,
     pub timeout_rate: f64,
+    /// Sets in strictly valid, on-time layouts. Failed runs contribute 0.
+    pub total_complete_sets: usize,
+    /// Mean of occupied/sheet area over all inputs; failed runs contribute 0.
+    pub mean_utilization_ratio: Option<f64>,
+    pub solve_ms_mean: Option<f64>,
+    pub solve_ms_median: Option<f64>,
+    pub solve_ms_max: Option<f64>,
+    /// Runs that exceeded the soft deadline (the solver was not interrupted).
+    pub overrun_runs: usize,
+}
+
+#[derive(Default)]
+struct SolverStats {
+    solve_ms: Vec<f64>,
+    utilization_sum: f64,
 }
 
 #[derive(Debug)]
@@ -102,6 +128,12 @@ struct Row<'a> {
     incumbent_complete_sets: Option<usize>,
     incumbent_path: Option<String>,
     incumbent_save_error: Option<String>,
+    first_valid_ms: Option<f64>,
+    incumbent_found_ms: Option<f64>,
+    overrun_ms: Option<f64>,
+    late_valid: Option<bool>,
+    late_complete_sets: Option<usize>,
+    late_waste_area_mm2: Option<f64>,
     status: &'static str,
     validation_status: &'static str,
     error_code: Option<&'static str>,
@@ -174,6 +206,7 @@ pub fn run_with_options(
     let mut csv = csv::Writer::from_writer(file);
     let mut summary = BenchSummary::default();
     let mut totals = BTreeMap::<_, WasteTotal>::new();
+    let mut stats = BTreeMap::<String, SolverStats>::new();
 
     for path in paths {
         let started = Instant::now();
@@ -243,6 +276,24 @@ pub fn run_with_options(
             summary.failed += usize::from(row.status != "ok");
             let solver = summary.solvers.entry(name.to_owned()).or_default();
             *solver.status_counts.entry(row.status).or_default() += 1;
+            if instance.is_ok() {
+                let stat = stats.entry(name.to_owned()).or_default();
+                let on_time = row.status == "ok";
+                stat.utilization_sum += if on_time {
+                    row.utilization_ratio.unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                solver.total_complete_sets += if on_time {
+                    row.complete_sets.unwrap_or(0)
+                } else {
+                    0
+                };
+                solver.overrun_runs += usize::from(row.overrun_ms.is_some_and(|ms| ms > 0.0));
+                if let Some(ms) = row.solve_ms {
+                    stat.solve_ms.push(ms);
+                }
+            }
             if let Some(score) = row.score_waste_area_mm2 {
                 let total = totals.entry(name).or_default();
                 total.add(score);
@@ -254,12 +305,55 @@ pub fn run_with_options(
 
     csv.flush()
         .map_err(|error| BenchError::at(&config.output, "flush CSV", error))?;
-    for solver in summary.solvers.values_mut() {
+    for (name, solver) in &mut summary.solvers {
         let runs = solver.status_counts.values().sum::<usize>() as f64;
         solver.strict_valid_rate = *solver.status_counts.get("ok").unwrap_or(&0) as f64 / runs;
         solver.timeout_rate = *solver.status_counts.get("timeout").unwrap_or(&0) as f64 / runs;
+        if let Some(stat) = stats.get_mut(name) {
+            if solver.scored_inputs > 0 {
+                solver.mean_utilization_ratio =
+                    Some(stat.utilization_sum / solver.scored_inputs as f64);
+            }
+            stat.solve_ms.sort_by(f64::total_cmp);
+            if let (Some(&max), true) = (stat.solve_ms.last(), !stat.solve_ms.is_empty()) {
+                let count = stat.solve_ms.len();
+                solver.solve_ms_max = Some(max);
+                solver.solve_ms_mean = Some(stat.solve_ms.iter().sum::<f64>() / count as f64);
+                solver.solve_ms_median = Some(if count % 2 == 1 {
+                    stat.solve_ms[count / 2]
+                } else {
+                    (stat.solve_ms[count / 2 - 1] + stat.solve_ms[count / 2]) / 2.0
+                });
+            }
+        }
     }
+    summary.ranking = rank_solvers(&summary.solvers);
     Ok(summary)
+}
+
+fn rank_solvers(solvers: &BTreeMap<String, SolverSummary>) -> Vec<RankEntry> {
+    let mut scored: Vec<_> = solvers
+        .iter()
+        .filter_map(|(name, solver)| Some((name, solver.total_waste_area_mm2?)))
+        .collect();
+    scored.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut ranking: Vec<RankEntry> = Vec::with_capacity(scored.len());
+    for (index, (name, total)) in scored.into_iter().enumerate() {
+        let rank = match ranking.last() {
+            Some(previous)
+                if compare_waste_totals(previous.total_waste_area_mm2, total).is_eq() =>
+            {
+                previous.rank
+            }
+            _ => index + 1,
+        };
+        ranking.push(RankEntry {
+            rank,
+            solver: name.clone(),
+            total_waste_area_mm2: total,
+        });
+    }
+    ranking
 }
 
 fn input_paths(input: &Path) -> Result<Vec<PathBuf>, BenchError> {
@@ -330,11 +424,13 @@ fn run_solver(
     };
     let mut incumbent = None;
     let mut stages = StageTimes::default();
+    let ctx = SolveContext::new(deadline);
     let attempt = catch_unwind(AssertUnwindSafe(|| {
         let mut publish = |solution: &Solution| {
             if Instant::now() <= deadline
                 && let Ok(candidate) = verify_candidate(instance, solution, &mut stages, row)
             {
+                ctx.record_valid(solution, candidate.metrics.complete_sets);
                 retain_best(&mut incumbent, candidate);
             }
         };
@@ -343,6 +439,22 @@ fn run_solver(
     let elapsed = started.elapsed();
     row.solver_elapsed_ms = Some(milliseconds(elapsed));
     row.solve_ms = Some(milliseconds(elapsed.saturating_sub(stages.total())));
+    row.overrun_ms = Some(milliseconds(elapsed.saturating_sub(budget)));
+    if elapsed > budget
+        && let Ok(Ok(solution)) = &attempt
+    {
+        // The deadline is soft: the late result is scored on the side only.
+        let mut scratch_row = Row::default();
+        let mut scratch_stages = StageTimes::default();
+        match verify_candidate(instance, solution, &mut scratch_stages, &mut scratch_row) {
+            Ok(candidate) => {
+                row.late_valid = Some(true);
+                row.late_complete_sets = Some(candidate.metrics.complete_sets);
+                row.late_waste_area_mm2 = Some(candidate.metrics.waste_area_mm2);
+            }
+            Err(_) => row.late_valid = Some(false),
+        }
+    }
     if elapsed > budget || matches!(attempt, Ok(Err(SolveError::Timeout))) {
         row.fail(
             "timeout",
@@ -354,6 +466,7 @@ fn run_solver(
             Ok(Ok(solution)) => match verify_candidate(instance, &solution, &mut stages, row) {
                 Ok(candidate) => {
                     row.validation_status = "valid";
+                    ctx.record_valid(&solution, candidate.metrics.complete_sets);
                     retain_best(&mut incumbent, candidate);
                 }
                 Err((status, code, message)) => {
@@ -378,6 +491,9 @@ fn run_solver(
     row.validate_ms = stages.validate.map(milliseconds);
     row.serialize_ms = stages.serialize.map(milliseconds);
     row.evaluate_ms = stages.evaluate.map(milliseconds);
+    let snapshot = ctx.snapshot();
+    row.first_valid_ms = snapshot.first_valid_ms;
+    row.incumbent_found_ms = snapshot.best.map(|best| best.found_ms);
     incumbent
 }
 

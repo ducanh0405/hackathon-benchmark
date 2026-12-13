@@ -93,21 +93,21 @@ impl Polygon {
     }
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Solution {
     #[serde(deserialize_with = "crate::input::deserialize_objects")]
     pub sets: Vec<PlacedSet>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlacedSet {
     #[serde(deserialize_with = "crate::input::deserialize_objects")]
     pub placements: Vec<Placement>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Placement {
     pub piece_id: String,

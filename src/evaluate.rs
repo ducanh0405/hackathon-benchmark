@@ -4,9 +4,9 @@ use std::fmt;
 
 use serde::Serialize;
 
-use crate::contest_rules::WA_TIE_MM2;
+use crate::contest_rules::{ScoringMode, WA_TIE_MM2};
 use crate::model::Instance;
-use crate::validate::ValidatedLayout;
+use crate::validate::{ValidatedLayout, ValidationReport};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Metrics {
@@ -68,6 +68,51 @@ pub fn penalty_score(instance: &Instance) -> PenaltyScore {
         complete_sets: 0,
         waste_area_mm2: instance.length_mm() * instance.width_mm(),
     }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScoreOutcome {
+    pub mode: ScoringMode,
+    pub complete_sets: usize,
+    pub waste_area_mm2: f64,
+    pub implicated_sets: usize,
+    /// Always false: parity with the organizers' checker has not been verified.
+    pub parity_verified: bool,
+}
+
+/// Scores a validation report under the chosen mode.
+///
+/// `StrictAllOrNothing`: any violation scores as an invalid test (WA = L x W).
+/// `DropInvalidSets`: only sets without a detected violation count (diagnostic).
+pub fn score_report(
+    instance: &Instance,
+    report: &ValidationReport<'_>,
+    mode: ScoringMode,
+) -> Result<ScoreOutcome, EvaluationError> {
+    let implicated_sets = report.diagnostics.implicated_sets.len();
+    let sheet_area = instance.length_mm() * instance.width_mm();
+    let (complete_sets, waste_area_mm2) = match (&report.result, mode) {
+        (Ok(layout), _) => {
+            let metrics = evaluate(layout)?;
+            (metrics.complete_sets, metrics.waste_area_mm2)
+        }
+        (Err(_), ScoringMode::StrictAllOrNothing) => (0, sheet_area),
+        (Err(_), ScoringMode::DropInvalidSets) => {
+            let sets = report.diagnostics.valid_sets.len();
+            let occupied = sets as f64 * instance.set_area_mm2();
+            if !occupied.is_finite() || occupied - sheet_area > 16.0 * f64::EPSILON * sheet_area {
+                return Err(EvaluationError);
+            }
+            (sets, sheet_area - occupied.min(sheet_area))
+        }
+    };
+    Ok(ScoreOutcome {
+        mode,
+        complete_sets,
+        waste_area_mm2,
+        implicated_sets,
+        parity_verified: false,
+    })
 }
 
 #[derive(Debug, Default)]

@@ -46,6 +46,20 @@ Chế độ `shared_input_local` đo `parse_ms` một lần cho mỗi file, rồ
 
 Adapter kiểm tra `SolveOptions.deadline`; runner dành trước `--safety-overhead-ms` và trừ thời gian parse khi tính deadline. Adapter có thể công bố ứng viên bằng `solve_with_incumbent`. Runner giữ ứng viên đã xác minh có nhiều bộ nhất. Nếu lượt thất bại sau đó, JSON của ứng viên được giữ trong thư mục `<csv>.incumbents` và đường dẫn được ghi vào CSV. Điểm của lượt lỗi vẫn theo chính sách phạt. Adapter bị treo cần cơ chế tiến trình con và hủy tiến trình, hiện còn chờ triển khai. Với web BTC, cần đo riêng thời gian từ gửi input đến tải output theo giải thích của BTC (`client_submit_to_download_ms`) và thời gian xử lý request phía server. CSV CLI chỉ có số đo cục bộ.
 
+## Soft deadline, anytime và thống kê tổng hợp
+
+Deadline hiện là **soft**: không có hard timeout, solver không bị ngắt. Solver chạy xong rồi runner mới đo. Nếu `solver_elapsed_ms` vượt ngân sách, dòng CSV có `status=timeout` và điểm chính thức bị phạt (WA = L × W). Kết quả muộn vẫn được chấm riêng ở các cột `overrun_ms`, `late_valid`, `late_complete_sets`, `late_waste_area_mm2`. Các cột `late_*` **không** vào tổng điểm. Solver treo vô hạn sẽ treo cả lượt `bench`; hard timeout bằng tiến trình con để sau.
+
+`SolveContext` (trong `src/solver.rs`) giữ nghiệm hợp lệ tốt nhất theo thời gian thực. `offer` kiểm tra nghiệm và chạy round-trip chính thức. `record_valid` ghi nghiệm đã kiểm. `should_stop` và `time_left` báo deadline. CSV có `first_valid_ms` và `incumbent_found_ms`. Mỗi cặp input–solver chạy đúng một lần.
+
+JSON tổng hợp theo solver thêm `total_complete_sets`, `mean_utilization_ratio`, `solve_ms_mean/median/max`, `overrun_runs` và mảng `ranking` theo tổng WA (tổng chênh `< 0,01 mm²` cùng hạng).
+
+## Chế độ chấm và kiểm tra va chạm
+
+`evaluate --scoring-mode strict` là mặc định: một vi phạm bất kỳ thì cả bài bị tính WA = L × W. `--scoring-mode drop-invalid` chỉ để chẩn đoán, đếm các bộ không bị liên đới vi phạm và cho `parity_verified: false`. Va chạm giữa hai bộ làm cả hai bộ bị liên đới. Tổng benchmark luôn theo `strict`.
+
+Validator dùng lưới đều 100 mm làm broad-phase. Hộp bao mỗi mảnh nới `0.5 + ε` mm mỗi phía và mảnh phủ quá 4096 ô được so với mọi mảnh khác. Lưới chỉ lọc cặp để nhanh hơn, không đổi kết quả hợp lệ; `BroadPhase::BruteForce` là bản đối chiếu O(N²) dùng trong test. `verify_official_roundtrip` và `verify_internal_roundtrip` (trong `contest_io`) kiểm tra lại đúng chuỗi JSON sẽ nộp.
+
 ## Chấm bảo thủ và đối chiếu checker BTC
 
 Validator nghiêm ngặt từ chối toàn bộ nghiệm nếu có đặt sai hoặc thiếu mảnh. Báo cáo chẩn đoán đánh dấu cả hai bộ khi chúng va chạm. Benchmark áp chính sách `conservative_whole_test` với WA bằng diện tích tấm cho nghiệm lỗi hoặc timeout. Tài liệu BTC có mô tả cả loại bộ lỗi lẫn phạt toàn bài. Số bộ không phát hiện lỗi trong báo cáo là chẩn đoán, với luật chấm từng bộ vẫn cần xác minh. Timing được báo riêng, chưa dùng để suy ra thứ hạng chung cuộc.

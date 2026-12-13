@@ -9,19 +9,20 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
 use crate::contest_rules::Profile;
+use crate::evaluate::{EvaluationError, Metrics, evaluate};
 use crate::geometry::{RigidTransform, subtract};
 use crate::input::{InputError, decode, deserialize_objects, present, read_json};
 use crate::model::{Instance, Point, Shape, Solution};
-use crate::validate::{ValidationError, validate, validate_official};
+use crate::validate::{ValidationError, inspect_official, validate, validate_official};
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OfficialSolution {
     #[serde(deserialize_with = "deserialize_objects")]
     pub placements: Vec<OfficialPlacement>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OfficialPlacement {
     pub set_id: SetId,
@@ -115,6 +116,119 @@ pub fn export_official(instance: &Instance, solution: &Solution) -> Result<Strin
     let submitted = parse_official(Path::new("<export>"), &json).map_err(ExportError::Parse)?;
     validate_official(instance, &submitted).map_err(ExportError::Invalid)?;
     Ok(json)
+}
+
+#[derive(Debug)]
+pub struct RoundtripReport {
+    /// The serialized submission that was re-read and re-validated.
+    pub json: String,
+    pub placements: usize,
+    pub metrics: Metrics,
+}
+
+#[derive(Debug)]
+pub enum RoundtripError {
+    Serialize(serde_json::Error),
+    Parse(InputError),
+    Invalid(ValidationError),
+    Evaluation(EvaluationError),
+    Mismatch { field: &'static str, detail: String },
+}
+
+impl fmt::Display for RoundtripError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Serialize(error) => error.fmt(f),
+            Self::Parse(error) => error.fmt(f),
+            Self::Invalid(error) => error.fmt(f),
+            Self::Evaluation(error) => error.fmt(f),
+            Self::Mismatch { field, detail } => {
+                write!(f, "round trip changed {field}: {detail}")
+            }
+        }
+    }
+}
+
+impl Error for RoundtripError {}
+
+fn same_metrics(left: &Metrics, right: &Metrics) -> bool {
+    left.complete_sets == right.complete_sets
+        && left.waste_area_mm2.to_bits() == right.waste_area_mm2.to_bits()
+        && left.used_length_mm.to_bits() == right.used_length_mm.to_bits()
+}
+
+/// Validate `submission`, serialize it, parse the bytes again, require an identical
+/// structure and bit-identical numbers, then validate and score the parsed copy.
+pub fn verify_official_roundtrip(
+    instance: &Instance,
+    submission: &OfficialSolution,
+) -> Result<RoundtripReport, RoundtripError> {
+    let original = inspect_official(instance, submission)
+        .result
+        .map_err(RoundtripError::Invalid)?;
+    let expected = evaluate(&original).map_err(RoundtripError::Evaluation)?;
+
+    let json = serde_json::to_string(submission).map_err(RoundtripError::Serialize)?;
+    let parsed = parse_official(Path::new("<roundtrip>"), &json).map_err(RoundtripError::Parse)?;
+    if parsed.placements.len() != submission.placements.len() {
+        return Err(RoundtripError::Mismatch {
+            field: "placements",
+            detail: format!(
+                "{} became {}",
+                submission.placements.len(),
+                parsed.placements.len()
+            ),
+        });
+    }
+    if let Some(index) = parsed
+        .placements
+        .iter()
+        .zip(&submission.placements)
+        .position(|(after, before)| after != before)
+    {
+        return Err(RoundtripError::Mismatch {
+            field: "placement",
+            detail: format!("placements[{index}] differs after parsing"),
+        });
+    }
+
+    let layout = inspect_official(instance, &parsed)
+        .result
+        .map_err(RoundtripError::Invalid)?;
+    let metrics = evaluate(&layout).map_err(RoundtripError::Evaluation)?;
+    if !same_metrics(&metrics, &expected) {
+        return Err(RoundtripError::Mismatch {
+            field: "metrics",
+            detail: "parsed copy scores differently".to_owned(),
+        });
+    }
+    Ok(RoundtripReport {
+        json,
+        placements: parsed.placements.len(),
+        metrics,
+    })
+}
+
+/// Validate an internal solution, convert it to the official format and round-trip it.
+pub fn verify_internal_roundtrip(
+    instance: &Instance,
+    solution: &Solution,
+) -> Result<RoundtripReport, RoundtripError> {
+    let internal = validate(instance, solution).map_err(RoundtripError::Invalid)?;
+    let internal = evaluate(&internal).map_err(RoundtripError::Evaluation)?;
+    let json = encode_validated(instance, solution).map_err(RoundtripError::Serialize)?;
+    let submission = parse_official(Path::new("<export>"), &json).map_err(RoundtripError::Parse)?;
+    let report = verify_official_roundtrip(instance, &submission)?;
+    if report.metrics.complete_sets != internal.complete_sets {
+        return Err(RoundtripError::Mismatch {
+            field: "complete_sets",
+            detail: format!(
+                "internal {} vs official {}",
+                internal.complete_sets, report.metrics.complete_sets
+            ),
+        });
+    }
+    Ok(RoundtripReport { json, ..report })
 }
 
 /// Caller must first validate the internal solution against this instance.
