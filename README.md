@@ -1,38 +1,62 @@
 # GL-Tech Hackathon Rust Benchmark
 
-Khung benchmark kiểm và chấm layout cắt vải theo cùng một bộ quy tắc cho mọi solver. Chạy từ thư mục chứa `Cargo.toml` bằng Rust stable. Trên Windows, dùng toolchain MSVC và giữ dataset train bên ngoài repository.
+Khung kiểm và chấm layout cắt vải cho IT Hackathon 2026. Chạy từ thư mục chứa `Cargo.toml` bằng Rust stable. Trên Windows, dùng toolchain MSVC. Dataset train có thể nằm ngoài repo hoặc trong `data/train/`, thư mục Git bỏ qua.
 
-## Kiểm và chấm layout mẫu
+## Chạy input và nghiệm mẫu
 
 ```powershell
-cargo run --release -- normalize examples/input.json
-cargo run --release -- validate examples/input.json examples/solution.json
-cargo run --release -- evaluate examples/input.json examples/solution.json
+# Mẫu hình học nhỏ
+cargo run --release -- evaluate examples/input.json examples/solution.json --profile generic
+
+# Đọc dữ liệu train của BTC từ thư mục ngoài repo
+$train = 'D:\GLTechBench\ITHackathon\train'
+cargo run --release -- normalize (Join-Path $train 'set_000000.json') --profile contest
+
+# Kiểm và chấm nghiệm theo schema nộp bài
+cargo run --release -- validate --profile contest --format official --input examples/contest_input.json --solution examples/contest_solution.json
+cargo run --release -- evaluate --profile contest --format official --input examples/contest_input.json --solution examples/contest_solution.json
+
+# Xuất một nghiệm nội bộ đã qua cửa kiểm tra nghiêm ngặt
+New-Item -ItemType Directory -Force results | Out-Null
+cargo run --release -- export-official --input examples/contest_input.json --solution examples/contest_internal_solution.json --output results\submission.json
+```
+
+`normalize`, `validate` và `evaluate` mặc định dùng profile `generic`. `validate` và `evaluate` mặc định đọc format `internal`. `export-official` luôn dùng profile `contest`, mặc định in JSON ra stdout và chỉ ghi file mới nếu truyền `--output`. Lệnh xuất kiểm tra layout nội bộ, sau đó đọc và kiểm tra lại chính chuỗi JSON sẽ xuất. Mẫu hỗn hợp ở trên cho 1 bộ, WA khoảng 8.982.546,018366 mm² và tỷ lệ sử dụng khoảng 0,001939331293.
+
+## Quy tắc và định dạng
+
+- Profile `contest` yêu cầu tấm **6000 × 1500 mm**, tối đa **30 loại** và **40 mảnh** trong một bộ. Đa giác đơn có **3–256** đỉnh theo thứ tự ngược chiều kim đồng hồ. Tọa độ đầu vào có độ phân giải tối đa 6 chữ số sau dấu thập phân. Ký pháp mũ và số 0 thừa được xét theo giá trị chính xác của số JSON. Hình tròn có bán kính nguyên **≥ 1 mm**. Train chỉ có đa giác. Các trường hợp chung có cả hình tròn.
+- Profile `generic` cho phép kích thước dương khác, bán kính dương không nguyên và giữ mẫu hình học nhỏ với dung sai `10⁻⁹ mm`. Cả hai profile giữ thứ tự và tọa độ đỉnh gốc. Contest từ chối danh sách lặp đỉnh đầu ở cuối. Generic giữ đỉnh đóng này khi serialize và chỉ bỏ nó khỏi vòng dùng để tính hình học.
+- Nghiệm nộp bài là `{"placements":[{"set_id":1,"piece_id":"C1","center":[260,50]}]}`. Một mảnh đa giác dùng `vertices` theo đúng số lượng và thứ tự đầu vào. `set_id` dùng để nhóm mảnh, và exporter đánh số từ 1. `{"placements":[]}` là nghiệm hợp lệ với 0 bộ. Adapter dùng format nội bộ `sets` với `piece_id`, `rotation_deg`, `translation_mm`. Tịnh tiến ánh xạ đỉnh đầu tiên của đa giác hoặc tâm hình tròn đến tọa độ đặt.
+- Validator contest khớp một phép quay thuận và tịnh tiến theo tất cả cặp đỉnh, rồi kiểm sai số Euclid lớn nhất **≤ 10⁻⁶ mm**. Kiểm biên và khoảng cách trên hình đã khớp, với dung sai biên **10⁻⁶ mm** và khoảng cách chấp nhận **≥ 1 − 10⁻⁶ mm**. Hình tròn dùng tâm và bán kính thật. Cho phép chạm biên vải. Mọi cặp mảnh đều phải đủ khoảng cách, kể cả giữa các bộ.
+- `waste_area_mm2` là `L × W − Nf × A_set` với diện tích hình tròn `πr²`. `utilization_ratio` nằm trong `[0,1]`, và `utilization_pct` là tỷ lệ nhân 100. Chiều dài sử dụng và diện tích phần vải dư cuối tấm là số liệu phụ. Nếu diện tích chiếm vượt quá diện tích tấm ngoài sai số làm tròn số học, evaluator báo lỗi. So sánh tổng WA chưa làm tròn với ngưỡng hòa **chênh lệch < 0,01 mm²**.
+
+## Benchmark và thời gian
+
+Cài `Solver` cho adapter, chuyển nghiệm thành `Solution` rồi đăng ký tại `registry()` trong `src/solver.rs`. Registry hiện trống. `list-solvers` trả `[]` và `bench` báo lỗi cấu hình cho đến khi đăng ký một adapter. `bench` mặc định dùng profile `contest` với ngân sách **120.000 ms** mỗi lượt. Dùng `--profile generic` cho benchmark mẫu hình học.
+
+```powershell
 cargo run --release -- list-solvers
+cargo run --release -- bench --profile contest --input $train --solver all --seed 42 --time-limit-ms 120000 --safety-overhead-ms 500 --commit (git rev-parse --short HEAD) --run-label train-01 --output results\run01.csv
 ```
 
-`normalize` kiểm schema và hình học đầu vào, rồi in JSON có thể đọc lại với kích thước, ID, số lượng và thứ tự đỉnh gốc. Layout mẫu đạt 1 bộ, WA 189 mm², tỷ lệ sử dụng 5,5% và chiều dài dùng 9 mm. `validate` và `evaluate` trả lỗi có mã và chỉ số set hoặc placement, tính từ 0. `evaluate` trả metric khi layout qua hết các bước kiểm.
+`bench` nhận một file hoặc các file JSON trực tiếp trong một thư mục. Mỗi đường dẫn là một lượt input, kể cả khi hai file có nội dung giống nhau. Lặp `--solver tên` để chọn nhiều solver. Các tên trùng chỉ chạy một lần. CSV dùng đường dẫn mới và có một dòng cho mỗi cặp input–solver. JSON tổng hợp trên stdout báo số lượt theo trạng thái, tỷ lệ hợp lệ và timeout, cùng tổng WA theo solver. Input lỗi được ghi riêng và loại khỏi tổng điểm vì thiếu instance hợp lệ.
 
-## Định dạng nghiệm nội bộ
+Chế độ `shared_input_local` đo `parse_ms` một lần cho mỗi file, rồi dùng lại instance cho mọi solver. `solve_ms` gồm khởi tạo adapter và chạy solver, đã trừ thời gian đo ở các pha kiểm, serialize và chấm ứng viên công bố trong lúc solve. `solver_elapsed_ms` là thời gian solve gồm cả các pha đó. `validate_ms` gồm kiểm layout nội bộ, đọc và kiểm lại JSON xuất. `serialize_ms` đo tạo JSON, `evaluate_ms` đo tính metric. `wall_time_ms` đo thời gian thực của riêng cặp sau khi đã parse chung, trước khi ghi kết quả ra đĩa. `attributed_local_ms` cộng thêm `parse_ms` để áp ngân sách địa phương cho mỗi cặp.
 
-`sets` chứa các bộ hoàn chỉnh. Mỗi set có mảng `placements`. Mỗi placement chứa `piece_id`, `rotation_deg` và `translation_mm` dạng `[x, y]`. Chiều `x` ứng với `L`. Góc dương quay ngược chiều kim đồng hồ. Để lấy vị trí thế giới, trừ đỉnh đầu tiên của hình gốc khỏi mỗi đỉnh, xoay rồi cộng `translation_mm`. `translation_mm` chính là vị trí đặt đỉnh đầu tiên. Mỗi set phải có đúng số bản sao của từng loại mảnh.
+Adapter kiểm tra `SolveOptions.deadline`; runner dành trước `--safety-overhead-ms` và trừ thời gian parse khi tính deadline. Adapter có thể công bố ứng viên bằng `solve_with_incumbent`. Runner giữ ứng viên đã xác minh có nhiều bộ nhất. Nếu lượt thất bại sau đó, JSON của ứng viên được giữ trong thư mục `<csv>.incumbents` và đường dẫn được ghi vào CSV. Điểm của lượt lỗi vẫn theo chính sách phạt. Adapter bị treo cần cơ chế tiến trình con và hủy tiến trình, hiện còn chờ triển khai. Với web BTC, cần đo riêng thời gian từ gửi input đến tải output theo giải thích của BTC (`client_submit_to_download_ms`) và thời gian xử lý request phía server. CSV CLI chỉ có số đo cục bộ.
 
-Mọi mảnh phải nằm trong tấm và cách mọi mảnh khác ít nhất 1 mm, kể cả giữa các set. Validator dùng dung sai tuyệt đối `10⁻⁹ mm` cho biên và ngưỡng khe, và cho phép mảnh chạm biên tấm. `waste_area_mm2` là diện tích tấm trừ diện tích các bộ hoàn chỉnh. Layout rỗng có 0 bộ, dùng chiều dài 0 và có WA bằng diện tích tấm. Schema nghiệm, dung sai và quy tắc chấm toàn bộ layout là quy ước benchmark nội bộ, chờ đối chiếu checker BTC. Hình học v1 dùng đa giác. Mở rộng hình tròn sẽ dùng bán kính và tâm làm gốc cục bộ khi schema được xác nhận.
+## Chấm bảo thủ và đối chiếu checker BTC
 
-## Tích hợp solver và chạy batch
+Validator nghiêm ngặt từ chối toàn bộ nghiệm nếu có đặt sai hoặc thiếu mảnh. Báo cáo chẩn đoán đánh dấu cả hai bộ khi chúng va chạm. Benchmark áp chính sách `conservative_whole_test` với WA bằng diện tích tấm cho nghiệm lỗi hoặc timeout. Tài liệu BTC có mô tả cả loại bộ lỗi lẫn phạt toàn bài. Số bộ không phát hiện lỗi trong báo cáo là chẩn đoán, với luật chấm từng bộ vẫn cần xác minh. Timing được báo riêng, chưa dùng để suy ra thứ hạng chung cuộc.
 
-Cài `Solver` cho adapter, chuyển nghiệm của thuật toán thành `Solution`, rồi đăng ký tên và hàm tạo tại `registry()` trong `src/solver.rs`. Registry hiện trống. Test batch dùng solver giả. Sau khi có adapter, chạy một solver bằng `--solver tên`, lặp cờ để chọn nhiều tên hoặc dùng riêng `--solver all`.
-
-```powershell
-cargo run --release -- bench --input 'D:\GLTechBench\ITHackathon\train' --solver all --seed 42 --time-limit-ms 10000 --output results\benchmark.csv
-```
-
-`bench` chạy các file JSON trực tiếp trong thư mục hoặc một file được chỉ định. CSV ghi một dòng cho mỗi cặp input–solver, kể cả lượt lỗi. Input được đọc một lần, với thời gian đọc và chuẩn hóa được ghi lại trên mỗi dòng của input đó. Thời gian solve gồm khởi tạo adapter, còn thời gian kiểm và chấm được đo riêng. Pha chưa chạy và metric chưa tính để trống. Dùng đường dẫn CSV mới cho mỗi batch.
-
-Adapter có trách nhiệm kiểm tra `SolveOptions.deadline` trong khi chạy. Runner đánh dấu `timeout` khi adapter báo hết giờ hoặc trả về quá hạn. Nếu cần cưỡng chế deadline, bước tiếp theo là chạy adapter trong tiến trình con. Mã thoát `0` báo thành công, `1` báo layout hoặc lượt benchmark lỗi, và `2` báo lỗi cấu hình, đọc hoặc ghi ở cấp lệnh.
+**Chờ đối chiếu checker BTC.** Khi có checker chính thức, chạy cùng input và JSON trên hai công cụ rồi ghi lại quyết định, bộ bị loại, Nf và WA. Dùng các ca mẫu hỗn hợp, rỗng, thiếu mảnh, lỗi schema, va chạm khác bộ, tiếp xúc biên, khe quanh epsilon và đỉnh nhiễu quanh ngưỡng rigid fit. Dùng cùng dữ liệu thời gian để xác minh cách phạt timeout và tie-break. Bộ test hiện tại kiểm theo bản chép quy tắc trong tài liệu review. [Tài liệu review](docs/GLTech_Codex_Contest_Compliance_Review.md)
 
 ```powershell
 cargo fmt --check
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
 cargo test
+cargo build --release
+$env:GLTECH_TRAIN_DIR = $train
+cargo test --test contest_compliance published_training_dataset -- --ignored --nocapture
 ```

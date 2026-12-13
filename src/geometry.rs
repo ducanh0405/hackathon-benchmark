@@ -2,10 +2,7 @@ use std::cmp::Ordering;
 
 use robust::{Coord, orient2d};
 
-use crate::model::Point;
-
-pub(crate) const TOLERANCE_MM: f64 = 1e-9;
-const MIN_CLEARANCE_MM: f64 = 1.0 - TOLERANCE_MM;
+use crate::model::{Point, Polygon};
 
 #[derive(Debug)]
 pub(crate) struct NumericError;
@@ -39,8 +36,21 @@ impl Bounds {
         dx.hypot(dy)
     }
 
-    pub fn clears(self, other: Self) -> bool {
-        self.distance(other) >= MIN_CLEARANCE_MM
+    pub fn clears(self, other: Self, clearance: f64) -> bool {
+        let distance = self.distance(other);
+        if distance <= clearance {
+            return false;
+        }
+        // Rounded circle bounds can be slightly narrower than their exact extents.
+        let scale = self
+            .min
+            .into_iter()
+            .chain(self.max)
+            .chain(other.min)
+            .chain(other.max)
+            .map(f64::abs)
+            .fold(0.0, f64::max);
+        distance - clearance > 8.0 * f64::EPSILON * scale
     }
 
     fn contains(self, [x, y]: Point) -> bool {
@@ -63,7 +73,7 @@ pub(crate) fn subtract([x, y]: Point, [origin_x, origin_y]: Point) -> Point {
     [x - origin_x, y - origin_y]
 }
 
-pub(crate) fn area(vertices: &[Point]) -> f64 {
+pub(crate) fn signed_area(vertices: &[Point]) -> f64 {
     let mut sum = 0.0;
     let mut correction = 0.0;
     for ([ax, ay], [bx, by]) in edges(vertices) {
@@ -72,7 +82,7 @@ pub(crate) fn area(vertices: &[Point]) -> f64 {
         correction = (next - sum) - term;
         sum = next;
     }
-    (sum * 0.5_f64).abs()
+    sum * 0.5
 }
 
 pub(crate) fn orientation(a: Point, b: Point, c: Point) -> Result<Ordering, NumericError> {
@@ -159,18 +169,22 @@ pub(crate) enum Separation {
     Clear,
 }
 
-pub(crate) fn separation(first: &[Point], second: &[Point]) -> Result<Separation, NumericError> {
+fn polygon_separation(
+    first: &[Point],
+    second: &[Point],
+    clearance: f64,
+) -> Result<Separation, NumericError> {
     let mut too_close = false;
     for (a, b) in edges(first) {
         for (c, d) in edges(second) {
             if segments_intersect(a, b, c, d)? {
                 return Ok(Separation::Intersects);
             }
-            if !too_close && !Bounds::of(&[a, b]).clears(Bounds::of(&[c, d])) {
-                too_close = point_segment_distance(a, c, d)? < MIN_CLEARANCE_MM
-                    || point_segment_distance(b, c, d)? < MIN_CLEARANCE_MM
-                    || point_segment_distance(c, a, b)? < MIN_CLEARANCE_MM
-                    || point_segment_distance(d, a, b)? < MIN_CLEARANCE_MM;
+            if !too_close && !Bounds::of(&[a, b]).clears(Bounds::of(&[c, d]), clearance) {
+                too_close = point_segment_distance(a, c, d)? < clearance
+                    || point_segment_distance(b, c, d)? < clearance
+                    || point_segment_distance(c, a, b)? < clearance
+                    || point_segment_distance(d, a, b)? < clearance;
             }
         }
     }
@@ -182,4 +196,161 @@ pub(crate) fn separation(first: &[Point], second: &[Point]) -> Result<Separation
     } else {
         Separation::Clear
     })
+}
+
+pub(crate) enum PlacedShape {
+    Polygon(Vec<Point>),
+    Circle { center: Point, radius: f64 },
+}
+
+impl PlacedShape {
+    pub fn bounds(&self) -> Option<Bounds> {
+        let bounds = match self {
+            Self::Polygon(vertices) => Bounds::of(vertices),
+            Self::Circle {
+                center: [x, y],
+                radius,
+            } => Bounds {
+                min: [x - radius, y - radius],
+                max: [x + radius, y + radius],
+            },
+        };
+        (finite_point(bounds.min) && finite_point(bounds.max)).then_some(bounds)
+    }
+
+    pub fn separation(&self, other: &Self, clearance: f64) -> Result<Separation, NumericError> {
+        match (self, other) {
+            (Self::Polygon(a), Self::Polygon(b)) => polygon_separation(a, b, clearance),
+            (
+                Self::Circle {
+                    center: a,
+                    radius: ra,
+                },
+                Self::Circle {
+                    center: b,
+                    radius: rb,
+                },
+            ) => {
+                let [dx, dy] = subtract(*a, *b);
+                classify_distance(dx.hypot(dy), ra + rb, clearance)
+            }
+            (Self::Polygon(vertices), Self::Circle { center, radius })
+            | (Self::Circle { center, radius }, Self::Polygon(vertices)) => {
+                if contains(vertices, *center)? {
+                    return Ok(Separation::Intersects);
+                }
+                let mut distance = f64::INFINITY;
+                for (a, b) in edges(vertices) {
+                    distance = distance.min(point_segment_distance(*center, a, b)?);
+                }
+                classify_distance(distance, *radius, clearance)
+            }
+        }
+    }
+}
+
+fn classify_distance(
+    distance: f64,
+    contact_limit: f64,
+    clearance: f64,
+) -> Result<Separation, NumericError> {
+    if !distance.is_finite() || !contact_limit.is_finite() {
+        return Err(NumericError);
+    }
+    Ok(if distance <= contact_limit {
+        Separation::Intersects
+    } else if distance < contact_limit + clearance {
+        Separation::TooClose
+    } else {
+        Separation::Clear
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RigidTransform {
+    sin: f64,
+    cos: f64,
+    translation: Point,
+}
+
+impl RigidTransform {
+    pub fn from_degrees(angle: f64, translation: Point) -> Option<Self> {
+        if !angle.is_finite() || !finite_point(translation) {
+            return None;
+        }
+        let (sin, cos) = (angle % 360.0).to_radians().sin_cos();
+        Some(Self {
+            sin,
+            cos,
+            translation,
+        })
+    }
+
+    pub fn apply(self, point: Point) -> Point {
+        let [x, y] = rotate(point, self.sin, self.cos);
+        [x + self.translation[0], y + self.translation[1]]
+    }
+}
+
+fn rotate([x, y]: Point, sin: f64, cos: f64) -> Point {
+    [x * cos - y * sin, x * sin + y * cos]
+}
+
+fn mean(vertices: &[Point]) -> Point {
+    let count = vertices.len() as f64;
+    vertices.iter().fold([0.0, 0.0], |[sx, sy], &[x, y]| {
+        [sx + x / count, sy + y / count]
+    })
+}
+
+/// Ordered least-squares fit constrained to a proper rotation, with maximum point residual.
+pub(crate) fn fit_polygon(
+    polygon: &Polygon,
+    submitted: &[Point],
+    epsilon: f64,
+) -> Option<Vec<Point>> {
+    if submitted.len() != polygon.vertices().len() || !submitted.iter().copied().all(finite_point) {
+        return None;
+    }
+    let source: Vec<_> = polygon
+        .vertices()
+        .iter()
+        .map(|&point| subtract(point, polygon.anchor()))
+        .collect();
+    let target_anchor = submitted[0];
+    let target: Vec<_> = submitted
+        .iter()
+        .map(|&point| subtract(point, target_anchor))
+        .collect();
+    let source_mean = mean(&source);
+    let target_mean = mean(&target);
+    let (dot, cross) = source
+        .iter()
+        .zip(&target)
+        .fold((0.0, 0.0), |(dot, cross), (&p, &q)| {
+            let [px, py] = subtract(p, source_mean);
+            let [qx, qy] = subtract(q, target_mean);
+            (dot + px * qx + py * qy, cross + px * qy - py * qx)
+        });
+    if !dot.is_finite() || !cross.is_finite() {
+        return None;
+    }
+    let (sin, cos) = cross.atan2(dot).sin_cos();
+    let fitted: Vec<_> = source
+        .iter()
+        .zip(&target)
+        .map(|(&p, &q)| {
+            let [rx, ry] = rotate(subtract(p, source_mean), sin, cos);
+            let point = [rx + target_mean[0], ry + target_mean[1]];
+            let [dx, dy] = subtract(point, q);
+            let world = [point[0] + target_anchor[0], point[1] + target_anchor[1]];
+            (dx.hypot(dy) <= epsilon && finite_point(world)).then_some(world)
+        })
+        .collect::<Option<_>>()?;
+    Some(
+        fitted
+            .into_iter()
+            .take(polygon.local_vertices().len())
+            .collect(),
+    )
 }

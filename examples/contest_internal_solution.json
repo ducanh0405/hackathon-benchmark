@@ -1,0 +1,11 @@
+{
+  "sets": [
+    {
+      "placements": [
+        {"piece_id": "R1", "rotation_deg": 0, "translation_mm": [0, 0]},
+        {"piece_id": "R1", "rotation_deg": 90, "translation_mm": [180, 0]},
+        {"piece_id": "C1", "rotation_deg": 0, "translation_mm": [260, 50]}
+      ]
+    }
+  ]
+}

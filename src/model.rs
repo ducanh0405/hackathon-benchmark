@@ -1,11 +1,16 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+
+use crate::contest_rules::Profile;
 
 pub type Point = [f64; 2];
 
 #[derive(Debug, Serialize)]
 pub struct Instance {
+    #[serde(skip)]
+    pub(crate) profile: Profile,
     #[serde(rename = "L")]
     pub(crate) length_mm: f64,
     #[serde(rename = "W")]
@@ -18,6 +23,10 @@ pub struct Instance {
 }
 
 impl Instance {
+    pub fn profile(&self) -> Profile {
+        self.profile
+    }
+
     pub fn length_mm(&self) -> f64 {
         self.length_mm
     }
@@ -47,6 +56,20 @@ pub struct PieceType {
 #[serde(untagged)]
 pub enum Shape {
     Polygon(Polygon),
+    Circle(Circle),
+}
+
+#[derive(Debug, Serialize)]
+pub struct Circle {
+    pub(crate) radius: Box<RawValue>,
+    #[serde(skip)]
+    pub(crate) radius_mm: f64,
+}
+
+impl Circle {
+    pub fn radius_mm(&self) -> f64 {
+        self.radius_mm
+    }
 }
 
 #[derive(Debug, Serialize)]

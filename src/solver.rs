@@ -31,6 +31,16 @@ impl Error for SolveError {}
 pub trait Solver {
     fn solve(&mut self, instance: &Instance, options: SolveOptions)
     -> Result<Solution, SolveError>;
+
+    /// Adapters can publish candidates during a search. The runner verifies each candidate.
+    fn solve_with_incumbent(
+        &mut self,
+        instance: &Instance,
+        options: SolveOptions,
+        _publish: &mut dyn FnMut(&Solution),
+    ) -> Result<Solution, SolveError> {
+        self.solve(instance, options)
+    }
 }
 
 pub type SolverFactory = fn() -> Box<dyn Solver>;

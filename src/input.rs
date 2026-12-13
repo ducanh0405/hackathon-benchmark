@@ -7,11 +7,13 @@ use std::path::{Path, PathBuf};
 
 use serde::de::{DeserializeOwned, MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 
+use crate::contest_rules::{self, Profile};
 use crate::geometry::{
-    area, between, edges, finite_point, orientation, segments_intersect, subtract,
+    between, edges, finite_point, orientation, segments_intersect, signed_area, subtract,
 };
-use crate::model::{Instance, PieceType, Point, Polygon, Shape, Solution};
+use crate::model::{Circle, Instance, PieceType, Point, Polygon, Shape, Solution};
 
 #[derive(Debug, Serialize)]
 pub struct InputError {
@@ -65,9 +67,9 @@ impl Error for InputError {}
 #[serde(deny_unknown_fields)]
 struct RawInstance {
     #[serde(rename = "L")]
-    length_mm: f64,
+    length_mm: InputNumber,
     #[serde(rename = "W")]
-    width_mm: f64,
+    width_mm: InputNumber,
     #[serde(deserialize_with = "deserialize_objects")]
     pieces: Vec<RawPiece>,
 }
@@ -77,7 +79,58 @@ struct RawInstance {
 struct RawPiece {
     id: String,
     quantity: u32,
-    vertices: Vec<Point>,
+    #[serde(default, deserialize_with = "present")]
+    vertices: Option<Vec<[InputNumber; 2]>>,
+    #[serde(default, deserialize_with = "present")]
+    radius: Option<InputNumber>,
+}
+
+struct InputNumber {
+    value: f64,
+    raw: Box<RawValue>,
+}
+
+impl<'de> Deserialize<'de> for InputNumber {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(decoder)?;
+        let value = serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+        Ok(Self { value, raw })
+    }
+}
+
+impl InputNumber {
+    fn decimals(&self) -> i64 {
+        let token = self.raw.get().trim_start_matches('-');
+        let (mantissa, exponent) = token.split_once(['e', 'E']).unwrap_or((token, "0"));
+        let exponent: i64 = exponent.parse().unwrap_or_else(|_| {
+            if exponent.starts_with('-') {
+                i64::MIN
+            } else {
+                i64::MAX
+            }
+        });
+        if mantissa.bytes().all(|byte| byte == b'0' || byte == b'.') {
+            return 0;
+        }
+        let fraction = mantissa
+            .split_once('.')
+            .map_or(0, |(_, fraction)| fraction.len());
+        let trailing_zeros = mantissa
+            .bytes()
+            .rev()
+            .filter(|&byte| byte != b'.')
+            .take_while(|&byte| byte == b'0')
+            .count();
+        (fraction as i64 - trailing_zeros as i64)
+            .saturating_sub(exponent)
+            .max(0)
+    }
+}
+
+pub(crate) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    decoder: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(decoder).map(Some)
 }
 
 struct JsonObject<T>(T);
@@ -111,11 +164,12 @@ where
         .map(|objects| objects.into_iter().map(|JsonObject(value)| value).collect())
 }
 
-fn read_json(file: &Path) -> Result<String, InputError> {
+pub(crate) fn read_json(file: &Path) -> Result<String, InputError> {
     fs::read_to_string(file).map_err(|error| InputError::new(file, "read_error", error.to_string()))
 }
 
-fn decode<T: DeserializeOwned>(file: &Path, json: &str) -> Result<T, InputError> {
+pub(crate) fn decode<T: DeserializeOwned>(file: &Path, json: &str) -> Result<T, InputError> {
+    let json = json.strip_prefix('\u{feff}').unwrap_or(json);
     let mut decoder = serde_json::Deserializer::from_str(json);
     let JsonObject(value) = serde_path_to_error::deserialize(&mut decoder).map_err(|error| {
         let field = error.path().to_string();
@@ -132,7 +186,11 @@ fn decode<T: DeserializeOwned>(file: &Path, json: &str) -> Result<T, InputError>
 }
 
 pub fn read_instance(file: &Path) -> Result<Instance, InputError> {
-    parse_instance(file, &read_json(file)?)
+    read_instance_with_profile(file, Profile::Generic)
+}
+
+pub fn read_instance_with_profile(file: &Path, profile: Profile) -> Result<Instance, InputError> {
+    parse_instance_with_profile(file, &read_json(file)?, profile)
 }
 
 pub fn read_solution(file: &Path) -> Result<Solution, InputError> {
@@ -140,10 +198,18 @@ pub fn read_solution(file: &Path) -> Result<Solution, InputError> {
 }
 
 pub fn parse_solution(file: &Path, json: &str) -> Result<Solution, InputError> {
-    decode(file, json.strip_prefix('\u{feff}').unwrap_or(json))
+    decode(file, json)
 }
 
 pub fn parse_instance(file: &Path, json: &str) -> Result<Instance, InputError> {
+    parse_instance_with_profile(file, json, Profile::Generic)
+}
+
+pub fn parse_instance_with_profile(
+    file: &Path,
+    json: &str,
+    profile: Profile,
+) -> Result<Instance, InputError> {
     let json = json.strip_prefix('\u{feff}').unwrap_or(json);
     let raw: RawInstance = decode(file, json).map_err(|mut error| {
         if let Some(id) = error
@@ -155,8 +221,12 @@ pub fn parse_instance(file: &Path, json: &str) -> Result<Instance, InputError> {
         }
         error
     })?;
-    for (field, dimension) in [("L", raw.length_mm), ("W", raw.width_mm)] {
-        if !dimension.is_finite() || dimension <= 0.0 {
+    let contest = profile == Profile::Contest;
+    for (field, dimension, expected) in [
+        ("L", &raw.length_mm, contest_rules::LENGTH_MM),
+        ("W", &raw.width_mm, contest_rules::WIDTH_MM),
+    ] {
+        if !dimension.value.is_finite() || dimension.value <= 0.0 {
             return Err(InputError::new(
                 file,
                 "invalid_dimension",
@@ -164,8 +234,16 @@ pub fn parse_instance(file: &Path, json: &str) -> Result<Instance, InputError> {
             )
             .at(field));
         }
+        if contest && (dimension.value != expected || dimension.decimals() != 0) {
+            return Err(InputError::new(
+                file,
+                "contest_dimension",
+                format!("expected exactly {expected} mm"),
+            )
+            .at(field));
+        }
     }
-    let sheet_area = raw.length_mm * raw.width_mm;
+    let sheet_area = raw.length_mm.value * raw.width_mm.value;
     if !sheet_area.is_finite() || sheet_area == 0.0 {
         return Err(InputError::new(
             file,
@@ -179,10 +257,19 @@ pub fn parse_instance(file: &Path, json: &str) -> Result<Instance, InputError> {
             InputError::new(file, "empty_recipe", "expected at least one piece type").at("pieces"),
         );
     }
+    if contest && raw.pieces.len() > contest_rules::MAX_TYPES {
+        return Err(InputError::new(
+            file,
+            "too_many_types",
+            format!("maximum {} types", contest_rules::MAX_TYPES),
+        )
+        .at("pieces"));
+    }
 
     let mut pieces = Vec::with_capacity(raw.pieces.len());
     let mut piece_indices = HashMap::with_capacity(raw.pieces.len());
     let mut set_area_mm2 = 0.0;
+    let mut total_quantity = 0_u64;
     for (index, piece) in raw.pieces.into_iter().enumerate() {
         let error = |code, field, message| {
             InputError::new(file, code, message)
@@ -206,30 +293,108 @@ pub fn parse_instance(file: &Path, json: &str) -> Result<Instance, InputError> {
                 "expected a positive integer quantity",
             ));
         }
-
-        let (local_vertices, piece_area) = normalize_polygon(&piece.vertices)
-            .map_err(|problem| error("invalid_polygon", "vertices", problem))?;
+        total_quantity += u64::from(piece.quantity);
+        if contest && total_quantity > contest_rules::MAX_PIECES_PER_SET {
+            return Err(error(
+                "too_many_pieces",
+                "quantity",
+                "total quantity exceeds the contest maximum",
+            ));
+        }
+        let (shape, piece_area) = match (piece.vertices, piece.radius) {
+            (Some(vertices), None) => {
+                if contest
+                    && !(contest_rules::MIN_POLYGON_VERTICES..=contest_rules::MAX_POLYGON_VERTICES)
+                        .contains(&vertices.len())
+                {
+                    return Err(error(
+                        "vertex_count",
+                        "vertices",
+                        "number of listed vertices is outside contest limits",
+                    ));
+                }
+                if contest
+                    && vertices
+                        .iter()
+                        .flatten()
+                        .any(|number| number.decimals() > contest_rules::MAX_COORDINATE_DECIMALS)
+                {
+                    return Err(error(
+                        "vertex_precision",
+                        "vertices",
+                        "coordinates require more than six fractional decimal places",
+                    ));
+                }
+                let vertices: Vec<_> = vertices
+                    .into_iter()
+                    .map(|point| point.map(|number| number.value))
+                    .collect();
+                let (local_vertices, piece_area) = normalize_polygon(&vertices, contest)
+                    .map_err(|problem| error("invalid_polygon", "vertices", problem))?;
+                (
+                    Shape::Polygon(Polygon {
+                        vertices,
+                        local_vertices,
+                    }),
+                    piece_area,
+                )
+            }
+            (None, Some(radius)) => {
+                let value = radius.value;
+                if !value.is_finite()
+                    || value <= 0.0
+                    || (contest
+                        && (value < contest_rules::MIN_CIRCLE_RADIUS_MM || radius.decimals() != 0))
+                {
+                    return Err(error(
+                        "invalid_radius",
+                        "radius",
+                        "expected a positive finite radius and an integer radius in contest mode",
+                    ));
+                }
+                let area = std::f64::consts::PI * value * value;
+                if !area.is_finite() || area == 0.0 {
+                    return Err(error(
+                        "non_finite_area",
+                        "radius",
+                        "circle area is outside the supported numeric range",
+                    ));
+                }
+                (
+                    Shape::Circle(Circle {
+                        radius: radius.raw,
+                        radius_mm: value,
+                    }),
+                    area,
+                )
+            }
+            _ => {
+                return Err(error(
+                    "invalid_shape",
+                    "vertices/radius",
+                    "expected exactly one of vertices or radius",
+                ));
+            }
+        };
         set_area_mm2 += piece_area * f64::from(piece.quantity);
         if !set_area_mm2.is_finite() {
             return Err(error(
                 "non_finite_area",
-                "vertices",
+                "vertices/radius",
                 "set area is outside the supported numeric range",
             ));
         }
         pieces.push(PieceType {
             id: piece.id,
             quantity: piece.quantity,
-            shape: Shape::Polygon(Polygon {
-                vertices: piece.vertices,
-                local_vertices,
-            }),
+            shape,
         });
     }
 
     Ok(Instance {
-        length_mm: raw.length_mm,
-        width_mm: raw.width_mm,
+        profile,
+        length_mm: raw.length_mm.value,
+        width_mm: raw.width_mm.value,
         pieces,
         piece_indices,
         set_area_mm2,
@@ -250,13 +415,16 @@ fn piece_id(json: &str, field: &str) -> Option<String> {
     )
 }
 
-fn normalize_polygon(vertices: &[Point]) -> Result<(Vec<Point>, f64), &'static str> {
+fn normalize_polygon(vertices: &[Point], contest: bool) -> Result<(Vec<Point>, f64), &'static str> {
     let vertices = if vertices.len() > 1 && vertices.first() == vertices.last() {
+        if contest {
+            return Err("contest polygon repeats its first vertex at the end");
+        }
         &vertices[..vertices.len() - 1]
     } else {
         vertices
     };
-    if vertices.len() < 3 {
+    if vertices.len() < contest_rules::MIN_POLYGON_VERTICES {
         return Err("expected at least three vertices");
     }
     if !vertices.iter().copied().all(finite_point) {
@@ -294,9 +462,12 @@ fn normalize_polygon(vertices: &[Point]) -> Result<(Vec<Point>, f64), &'static s
     if !local.iter().copied().all(finite_point) || edges(&local).any(|(a, b)| a == b) {
         return Err("polygon loses coordinate precision at its local origin");
     }
-    let piece_area = area(&local);
+    let piece_area = signed_area(&local);
     if !piece_area.is_finite() || piece_area == 0.0 {
         return Err("expected a positive finite polygon area");
     }
-    Ok((local, piece_area))
+    if contest && piece_area < 0.0 {
+        return Err("contest polygon vertices must be counterclockwise");
+    }
+    Ok((local, piece_area.abs()))
 }

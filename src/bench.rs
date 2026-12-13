@@ -1,17 +1,21 @@
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::panic::catch_unwind;
+use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::evaluate::evaluate;
-use crate::input::read_instance;
-use crate::model::Instance;
+use crate::contest_io::{encode_validated, parse_official};
+use crate::contest_rules::{MAX_WALL_TIME_MS, Profile};
+use crate::evaluate::{Metrics, SCORE_POLICY, WasteTotal, evaluate, penalty_score};
+use crate::input::read_instance_with_profile;
+use crate::model::{Instance, Solution};
 use crate::solver::{Registry, SolveError, SolveOptions, SolverFactory};
-use crate::validate::validate;
+use crate::validate::{ValidationReport, inspect_internal, inspect_official};
 
 pub struct BenchConfig {
     pub input: PathBuf,
@@ -22,9 +26,27 @@ pub struct BenchConfig {
 }
 
 #[derive(Debug, Default)]
+pub struct BenchOptions {
+    pub profile: Profile,
+    pub safety_overhead_ms: u64,
+    pub commit: Option<String>,
+    pub run_label: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize)]
 pub struct BenchSummary {
     pub runs: usize,
     pub failed: usize,
+    pub solvers: BTreeMap<String, SolverSummary>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct SolverSummary {
+    pub status_counts: BTreeMap<&'static str, usize>,
+    pub scored_inputs: usize,
+    pub total_waste_area_mm2: Option<f64>,
+    pub strict_valid_rate: f64,
+    pub timeout_rate: f64,
 }
 
 #[derive(Debug)]
@@ -50,14 +72,36 @@ struct Row<'a> {
     solver: &'a str,
     seed: u64,
     budget_ms: u64,
-    read_normalize_ms: f64,
+    safety_overhead_ms: u64,
+    solver_budget_ms: Option<f64>,
+    profile: Profile,
+    timing_mode: &'static str,
+    package_version: &'static str,
+    build_mode: &'static str,
+    commit: Option<&'a str>,
+    run_label: Option<&'a str>,
+    parse_ms: f64,
     solve_ms: Option<f64>,
-    validate_evaluate_ms: Option<f64>,
-    runtime_ms: f64,
+    solver_elapsed_ms: Option<f64>,
+    validate_ms: Option<f64>,
+    serialize_ms: Option<f64>,
+    evaluate_ms: Option<f64>,
+    wall_time_ms: f64,
+    attributed_local_ms: f64,
     complete_sets: Option<usize>,
+    set_area_mm2: Option<f64>,
     waste_area_mm2: Option<f64>,
+    utilization_ratio: Option<f64>,
     utilization_pct: Option<f64>,
     used_length_mm: Option<f64>,
+    end_remnant_area_mm2: Option<f64>,
+    score_policy: &'static str,
+    score_waste_area_mm2: Option<f64>,
+    submitted_sets: Option<usize>,
+    sets_without_detected_violations: Option<usize>,
+    incumbent_complete_sets: Option<usize>,
+    incumbent_path: Option<String>,
+    incumbent_save_error: Option<String>,
     status: &'static str,
     validation_status: &'static str,
     error_code: Option<&'static str>,
@@ -70,14 +114,46 @@ impl Row<'_> {
         self.error_code = Some(code);
         self.error_message = Some(message.into());
     }
+
+    fn score(&mut self, metrics: Metrics) {
+        self.submitted_sets = Some(metrics.complete_sets);
+        self.sets_without_detected_violations = Some(metrics.complete_sets);
+        self.complete_sets = Some(metrics.complete_sets);
+        self.set_area_mm2 = Some(metrics.set_area_mm2);
+        self.waste_area_mm2 = Some(metrics.waste_area_mm2);
+        self.utilization_ratio = Some(metrics.utilization_ratio);
+        self.utilization_pct = Some(metrics.utilization_pct);
+        self.used_length_mm = Some(metrics.used_length_mm);
+        self.end_remnant_area_mm2 = Some(metrics.end_remnant_area_mm2);
+        self.score_waste_area_mm2 = self.waste_area_mm2;
+    }
 }
 
 pub fn run(config: &BenchConfig, registry: &Registry) -> Result<BenchSummary, BenchError> {
+    run_with_options(config, registry, &BenchOptions::default())
+}
+
+pub fn run_with_options(
+    config: &BenchConfig,
+    registry: &Registry,
+    options: &BenchOptions,
+) -> Result<BenchSummary, BenchError> {
     let selected = registry.select(&config.solvers).map_err(BenchError)?;
     let budget = Duration::from_millis(config.time_limit_ms);
     if budget.is_zero() || Instant::now().checked_add(budget).is_none() {
         return Err(BenchError(
             "time limit must be positive and fit the system clock".to_owned(),
+        ));
+    }
+    if options.profile == Profile::Contest && config.time_limit_ms > MAX_WALL_TIME_MS {
+        return Err(BenchError(format!(
+            "contest time limit must be at most {MAX_WALL_TIME_MS} ms"
+        )));
+    }
+    let overhead = Duration::from_millis(options.safety_overhead_ms);
+    if overhead >= budget {
+        return Err(BenchError(
+            "safety overhead must be less than the time limit".to_owned(),
         ));
     }
     let paths = input_paths(&config.input)?;
@@ -97,39 +173,92 @@ pub fn run(config: &BenchConfig, registry: &Registry) -> Result<BenchSummary, Be
         .map_err(|error| BenchError::at(&config.output, "create CSV", error))?;
     let mut csv = csv::Writer::from_writer(file);
     let mut summary = BenchSummary::default();
+    let mut totals = BTreeMap::<_, WasteTotal>::new();
 
     for path in paths {
         let started = Instant::now();
-        let instance = read_instance(&path);
-        let read_normalize_ms = milliseconds(started.elapsed());
+        let instance = read_instance_with_profile(&path, options.profile);
+        let parse_time = started.elapsed();
         let input = path.to_string_lossy();
         for &(name, factory) in &selected {
+            let started = Instant::now();
             let mut row = Row {
                 input: &input,
                 solver: name,
                 seed: config.seed,
                 budget_ms: config.time_limit_ms,
-                read_normalize_ms,
+                safety_overhead_ms: options.safety_overhead_ms,
+                profile: options.profile,
+                timing_mode: "shared_input_local",
+                package_version: env!("CARGO_PKG_VERSION"),
+                build_mode: if cfg!(debug_assertions) {
+                    "debug"
+                } else {
+                    "release"
+                },
+                commit: options
+                    .commit
+                    .as_deref()
+                    .or(option_env!("GLTECH_BUILD_COMMIT")),
+                run_label: options.run_label.as_deref(),
+                parse_ms: milliseconds(parse_time),
+                score_policy: SCORE_POLICY,
                 status: "ok",
                 validation_status: "skipped",
                 ..Row::default()
             };
+            let mut incumbent = None;
             match &instance {
-                Ok(instance) => run_solver(instance, config.seed, budget, factory, &mut row),
+                Ok(instance) => {
+                    row.score_waste_area_mm2 = Some(penalty_score(instance).waste_area_mm2);
+                    let solver_budget = (budget - overhead).saturating_sub(parse_time);
+                    incumbent = run_solver(instance, config.seed, solver_budget, factory, &mut row);
+                }
                 Err(error) => row.fail("input_error", error.code, error.to_string()),
             }
-            row.runtime_ms = row.read_normalize_ms
-                + row.solve_ms.unwrap_or_default()
-                + row.validate_evaluate_ms.unwrap_or_default();
+            let wall_time = started.elapsed();
+            row.wall_time_ms = milliseconds(wall_time);
+            row.attributed_local_ms = milliseconds(parse_time + wall_time);
+            if instance.is_ok() && row.status != "timeout" && parse_time + wall_time > budget {
+                row.fail(
+                    "timeout",
+                    "deadline_exceeded",
+                    "attributed local processing exceeded the test budget",
+                );
+            }
+            if let Some(incumbent) = incumbent {
+                if row.status == "ok" {
+                    row.score(incumbent.metrics);
+                } else {
+                    row.incumbent_complete_sets = Some(incumbent.metrics.complete_sets);
+                    match save_incumbent(&config.output, summary.runs + 1, &incumbent.json) {
+                        Ok(path) => row.incumbent_path = Some(path.to_string_lossy().into_owned()),
+                        Err(error) => row.incumbent_save_error = Some(error.to_string()),
+                    }
+                }
+            }
             csv.serialize(&row)
                 .map_err(|error| BenchError::at(&config.output, "write CSV", error))?;
             summary.runs += 1;
             summary.failed += usize::from(row.status != "ok");
+            let solver = summary.solvers.entry(name.to_owned()).or_default();
+            *solver.status_counts.entry(row.status).or_default() += 1;
+            if let Some(score) = row.score_waste_area_mm2 {
+                let total = totals.entry(name).or_default();
+                total.add(score);
+                solver.total_waste_area_mm2 = Some(total.total());
+                solver.scored_inputs += 1;
+            }
         }
     }
 
     csv.flush()
         .map_err(|error| BenchError::at(&config.output, "flush CSV", error))?;
+    for solver in summary.solvers.values_mut() {
+        let runs = solver.status_counts.values().sum::<usize>() as f64;
+        solver.strict_valid_rate = *solver.status_counts.get("ok").unwrap_or(&0) as f64 / runs;
+        solver.timeout_rate = *solver.status_counts.get("timeout").unwrap_or(&0) as f64 / runs;
+    }
     Ok(summary)
 }
 
@@ -180,64 +309,170 @@ fn run_solver(
     budget: Duration,
     factory: SolverFactory,
     row: &mut Row<'_>,
-) {
+) -> Option<Candidate> {
     let started = Instant::now();
+    row.solver_budget_ms = Some(milliseconds(budget));
+    if budget.is_zero() {
+        row.fail(
+            "timeout",
+            "deadline_exceeded",
+            "parsing and reserved overhead exhausted the test budget",
+        );
+        return None;
+    }
     let Some(deadline) = started.checked_add(budget) else {
         row.fail(
             "solver_error",
             "invalid_deadline",
             "deadline no longer fits the system clock",
         );
-        return;
+        return None;
     };
-    let attempt = catch_unwind(|| factory().solve(instance, SolveOptions { seed, deadline }));
+    let mut incumbent = None;
+    let mut stages = StageTimes::default();
+    let attempt = catch_unwind(AssertUnwindSafe(|| {
+        let mut publish = |solution: &Solution| {
+            if Instant::now() <= deadline
+                && let Ok(candidate) = verify_candidate(instance, solution, &mut stages, row)
+            {
+                retain_best(&mut incumbent, candidate);
+            }
+        };
+        factory().solve_with_incumbent(instance, SolveOptions { seed, deadline }, &mut publish)
+    }));
     let elapsed = started.elapsed();
-    row.solve_ms = Some(milliseconds(elapsed));
+    row.solver_elapsed_ms = Some(milliseconds(elapsed));
+    row.solve_ms = Some(milliseconds(elapsed.saturating_sub(stages.total())));
     if elapsed > budget || matches!(attempt, Ok(Err(SolveError::Timeout))) {
         row.fail(
             "timeout",
             "deadline_exceeded",
             "solver reached its deadline",
         );
-        return;
-    }
-    let solution = match attempt {
-        Ok(Ok(solution)) => solution,
-        Ok(Err(error)) => {
-            row.fail("solver_error", "solve_failed", error.to_string());
-            return;
-        }
-        Err(panic) => {
-            let message = panic
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| panic.downcast_ref::<&str>().copied())
-                .unwrap_or("solver panicked");
-            row.fail("solver_error", "solver_panic", message);
-            return;
-        }
-    };
-
-    let started = Instant::now();
-    match validate(instance, &solution) {
-        Ok(layout) => {
-            row.validation_status = "valid";
-            match evaluate(&layout) {
-                Ok(metrics) => {
-                    row.complete_sets = Some(metrics.complete_sets);
-                    row.waste_area_mm2 = Some(metrics.waste_area_mm2);
-                    row.utilization_pct = Some(metrics.utilization_pct);
-                    row.used_length_mm = Some(metrics.used_length_mm);
+    } else {
+        match attempt {
+            Ok(Ok(solution)) => match verify_candidate(instance, &solution, &mut stages, row) {
+                Ok(candidate) => {
+                    row.validation_status = "valid";
+                    retain_best(&mut incumbent, candidate);
                 }
-                Err(error) => row.fail("evaluation_error", "non_finite_metrics", error.to_string()),
+                Err((status, code, message)) => {
+                    row.validation_status = match status {
+                        "invalid_layout" => "invalid",
+                        _ => "valid",
+                    };
+                    row.fail(status, code, message);
+                }
+            },
+            Ok(Err(error)) => row.fail("solver_error", "solve_failed", error.to_string()),
+            Err(panic) => {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or("solver panicked");
+                row.fail("solver_error", "solver_panic", message);
             }
         }
-        Err(error) => {
-            row.validation_status = "invalid";
-            row.fail("invalid_layout", error.code, error.to_string());
-        }
     }
-    row.validate_evaluate_ms = Some(milliseconds(started.elapsed()));
+    row.validate_ms = stages.validate.map(milliseconds);
+    row.serialize_ms = stages.serialize.map(milliseconds);
+    row.evaluate_ms = stages.evaluate.map(milliseconds);
+    incumbent
+}
+
+struct Candidate {
+    metrics: Metrics,
+    json: String,
+}
+
+fn retain_best(incumbent: &mut Option<Candidate>, candidate: Candidate) {
+    if incumbent
+        .as_ref()
+        .is_none_or(|best| candidate.metrics.complete_sets > best.metrics.complete_sets)
+    {
+        *incumbent = Some(candidate);
+    }
+}
+
+#[derive(Default)]
+struct StageTimes {
+    validate: Option<Duration>,
+    serialize: Option<Duration>,
+    evaluate: Option<Duration>,
+}
+
+impl StageTimes {
+    fn total(&self) -> Duration {
+        self.validate.unwrap_or_default()
+            + self.serialize.unwrap_or_default()
+            + self.evaluate.unwrap_or_default()
+    }
+}
+
+type CandidateError = (&'static str, &'static str, String);
+
+fn verify_candidate(
+    instance: &Instance,
+    solution: &Solution,
+    stages: &mut StageTimes,
+    row: &mut Row<'_>,
+) -> Result<Candidate, CandidateError> {
+    let started = Instant::now();
+    let report = inspect_internal(instance, solution);
+    *stages.validate.get_or_insert(Duration::ZERO) += started.elapsed();
+    check_report(report, row)?;
+
+    let started = Instant::now();
+    let encoded = encode_validated(instance, solution);
+    *stages.serialize.get_or_insert(Duration::ZERO) += started.elapsed();
+    let json = encoded.map_err(|error| {
+        (
+            "evaluation_error",
+            "serialization_failed",
+            error.to_string(),
+        )
+    })?;
+
+    let started = Instant::now();
+    let report = parse_official(Path::new("<candidate>"), &json)
+        .map(|submission| inspect_official(instance, &submission));
+    *stages.validate.get_or_insert(Duration::ZERO) += started.elapsed();
+    let report = report.map_err(|error| ("invalid_layout", error.code, error.to_string()))?;
+    let layout = check_report(report, row)?;
+
+    let started = Instant::now();
+    let result = evaluate(&layout);
+    *stages.evaluate.get_or_insert(Duration::ZERO) += started.elapsed();
+    let metrics =
+        result.map_err(|error| ("evaluation_error", "invalid_metrics", error.to_string()))?;
+    Ok(Candidate { metrics, json })
+}
+
+fn check_report<'a>(
+    report: ValidationReport<'a>,
+    row: &mut Row<'_>,
+) -> Result<crate::validate::ValidatedLayout<'a>, CandidateError> {
+    row.submitted_sets = Some(report.diagnostics.submitted_sets);
+    row.sets_without_detected_violations =
+        Some(report.diagnostics.sets_without_detected_violations);
+    report
+        .result
+        .map_err(|error| ("invalid_layout", error.code, error.to_string()))
+}
+
+fn save_incumbent(output: &Path, ordinal: usize, json: &str) -> Result<PathBuf, std::io::Error> {
+    let mut directory = output.as_os_str().to_owned();
+    directory.push(".incumbents");
+    let directory = PathBuf::from(directory);
+    fs::create_dir_all(&directory)?;
+    let path = directory.join(format!("run-{ordinal}.json"));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    file.write_all(json.as_bytes())?;
+    Ok(path)
 }
 
 fn milliseconds(duration: Duration) -> f64 {

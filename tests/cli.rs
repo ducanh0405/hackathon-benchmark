@@ -31,8 +31,9 @@ fn normalize_validate_evaluate_and_list_solvers() {
     assert_eq!(
         serde_json::from_slice::<Value>(&report.stdout).unwrap(),
         json!({
-            "validation_status":"valid", "complete_sets":1, "waste_area_mm2":189.0,
-            "utilization_pct":5.5, "used_length_mm":9.0
+            "validation_status":"valid", "complete_sets":1, "set_area_mm2":11.0,
+            "waste_area_mm2":189.0, "utilization_ratio":0.055, "utilization_pct":5.5,
+            "used_length_mm":9.0, "end_remnant_area_mm2":110.0
         })
     );
 
@@ -78,4 +79,70 @@ fn empty_production_registry_rejects_a_batch_without_creating_csv() {
     assert_eq!(result.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&result.stderr).contains("no solvers are registered"));
     assert!(!csv.exists());
+}
+
+#[test]
+fn contest_cli_exports_and_scores_the_actual_written_json() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("submission.json");
+    let output = output.to_str().unwrap();
+    let args = [
+        "export-official",
+        "--input",
+        "examples/contest_input.json",
+        "--solution",
+        "examples/contest_internal_solution.json",
+        "--output",
+        output,
+    ];
+    let exported = cli(&args);
+    assert!(
+        exported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    let submitted = fs::read(output).unwrap();
+    assert_eq!(cli(&args).status.code(), Some(2));
+    assert_eq!(fs::read(output).unwrap(), submitted);
+
+    let result = cli(&[
+        "evaluate",
+        "--profile",
+        "contest",
+        "--format",
+        "official",
+        "--input",
+        "examples/contest_input.json",
+        "--solution",
+        output,
+    ]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = serde_json::from_slice::<Value>(&result.stdout).unwrap();
+    assert_eq!(report["complete_sets"], 1);
+    assert_eq!(report["validation_status"], "valid");
+}
+
+#[test]
+fn official_cli_reports_malformed_output_as_a_penalty() {
+    let result = cli(&[
+        "evaluate",
+        "examples/contest_input.json",
+        "examples/contest_internal_solution.json",
+        "--profile",
+        "contest",
+        "--format",
+        "official",
+    ]);
+    assert_eq!(result.status.code(), Some(1));
+    let report = serde_json::from_slice::<Value>(&result.stdout).unwrap();
+    assert_eq!(report["error"]["code"], "invalid_json");
+    assert_eq!(report["score"]["policy"], "conservative_whole_test");
+    assert_eq!(
+        report["score"]["waste_area_mm2"],
+        gltech_rust_check::contest_rules::SHEET_AREA_MM2
+    );
 }

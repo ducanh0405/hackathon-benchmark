@@ -1,4 +1,6 @@
 pub mod bench;
+pub mod contest_io;
+pub mod contest_rules;
 pub mod evaluate;
 mod geometry;
 pub mod input;

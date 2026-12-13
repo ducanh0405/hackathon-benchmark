@@ -33,7 +33,9 @@ fn normalize_preserves_geometry_order_and_allows_collinear_and_closing_vertices(
         "pieces": [{"id": "a", "quantity": 2, "vertices": [[10, 5], [11, 5], [12, 5], [12, 7], [10, 7], [10, 5]]}]
     });
     let instance = input(&format!("\u{feff}{document}"));
-    let Shape::Polygon(polygon) = &instance.pieces()[0].shape;
+    let Shape::Polygon(polygon) = &instance.pieces()[0].shape else {
+        panic!("expected a polygon fixture");
+    };
     assert_eq!(polygon.anchor(), [10.0, 5.0]);
     assert_eq!(polygon.vertices().len(), 6);
     assert_eq!(

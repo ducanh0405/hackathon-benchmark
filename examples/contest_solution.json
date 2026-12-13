@@ -1,0 +1,7 @@
+{
+  "placements": [
+    {"set_id": 1, "piece_id": "R1", "vertices": [[0, 0], [60, 0], [60, 80], [0, 80]]},
+    {"set_id": 1, "piece_id": "R1", "vertices": [[180, 0], [180, 60], [100, 60], [100, 0]]},
+    {"set_id": 1, "piece_id": "C1", "center": [260, 50]}
+  ]
+}

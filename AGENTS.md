@@ -2,9 +2,9 @@
 
 ## Project Structure
 
-`gltech_rust_check` is a Rust 2024 crate for benchmarking fabric cutting layouts. `src/main.rs` defines the CLI, and `src/lib.rs` exposes the input, solver, validation, evaluation, and benchmark modules. Keep shared logic in the library. `examples/` contains an input and layout for smoke tests. Keep the full training dataset outside the repository.
+`gltech_rust_check` is a Rust 2024 crate for benchmarking fabric cutting layouts. `src/main.rs` defines the CLI, and `src/lib.rs` exposes the library modules. Keep contest constants in `src/contest_rules.rs` and submission I/O in `src/contest_io.rs`. `examples/` has generic and contest smoke fixtures. Keep the training dataset outside Git or under the ignored `data/` directory.
 
-Git ignores new build output under `target/`. The repository already tracks some files there, along with `src/main.exe` and `src/main.pdb`. Review `git status --short` after building and stage source and manifest changes by path.
+Git ignores build output, local datasets, and reports under `results/`. Use `cargo run -- evaluate examples/input.json examples/solution.json --profile generic` for a local smoke test. Use the contest profile and official format when checking a submission.
 
 ## Build and Development Commands
 
@@ -12,7 +12,6 @@ Run these commands from the directory containing `Cargo.toml`.
 
 - `cargo check` checks compilation without producing an executable.
 - `cargo build` builds the debug binary under `target/debug/`.
-- `cargo run -- evaluate examples/input.json examples/solution.json` checks and scores the example layout.
 - `cargo fmt --check` checks formatting. Use `cargo fmt` to apply fixes.
 - `cargo clippy` runs Rust's standard linter.
 
@@ -26,4 +25,4 @@ Run `cargo test` to execute the standard Rust test harness. Tests in `tests/` ex
 
 ## Commits and Pull Requests
 
-The only commit is `initial commit`. Use a short, descriptive subject such as `Add greeting output test`. In a pull request, describe the behavior change, list the checks you ran, and link a related issue if one exists. For console output changes, include an example of the new output.
+Use a short, descriptive commit subject such as `Validate official circle placements`. In a pull request, describe the behavior change, list the checks you ran, and link a related issue if one exists. For console output changes, include an example of the new output.
