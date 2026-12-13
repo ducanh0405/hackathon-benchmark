@@ -4,8 +4,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::contest_io::verify_internal_roundtrip;
-use crate::model::{Instance, Solution};
+use crate::contest::io::verify_internal_roundtrip;
+use crate::layout::model::{Instance, Solution};
 
 #[derive(Clone, Copy, Debug)]
 pub struct SolveOptions {

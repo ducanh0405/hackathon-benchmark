@@ -8,12 +8,12 @@ use std::sync::Arc;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
-use crate::contest_rules::Profile;
-use crate::evaluate::{EvaluationError, Metrics, evaluate};
-use crate::geometry::{RigidTransform, subtract};
-use crate::input::{InputError, decode, deserialize_objects, present, read_json};
-use crate::model::{Instance, Point, Shape, Solution};
-use crate::validate::{ValidationError, inspect_official, validate, validate_official};
+use super::rules::Profile;
+use crate::layout::input::{InputError, decode, deserialize_objects, present, read_json};
+use crate::layout::model::{Instance, Point, Shape, Solution};
+use crate::validation::evaluate::{EvaluationError, Metrics, evaluate};
+use crate::validation::geometry::{RigidTransform, subtract};
+use crate::validation::validate::{ValidationError, inspect_official, validate, validate_official};
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

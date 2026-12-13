@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use crate::contest_rules::Profile;
+use super::input::deserialize_objects;
+use crate::contest::rules::Profile;
 
 pub type Point = [f64; 2];
 
@@ -96,14 +97,14 @@ impl Polygon {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Solution {
-    #[serde(deserialize_with = "crate::input::deserialize_objects")]
+    #[serde(deserialize_with = "deserialize_objects")]
     pub sets: Vec<PlacedSet>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlacedSet {
-    #[serde(deserialize_with = "crate::input::deserialize_objects")]
+    #[serde(deserialize_with = "deserialize_objects")]
     pub placements: Vec<Placement>,
 }
 

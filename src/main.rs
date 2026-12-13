@@ -5,15 +5,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use gltech_rust_check::bench::{self, BenchConfig, BenchOptions};
-use gltech_rust_check::contest_io::{ExportError, export_official, read_official};
-use gltech_rust_check::contest_rules::{self, Profile, ScoringMode};
-use gltech_rust_check::evaluate::{
+use gltech_rust_check::benchmark::runner::{self as bench, BenchConfig, BenchOptions};
+use gltech_rust_check::benchmark::solver;
+use gltech_rust_check::contest::io::{ExportError, export_official, read_official};
+use gltech_rust_check::contest::rules::{self as contest_rules, Profile, ScoringMode};
+use gltech_rust_check::layout::input::{read_instance_with_profile, read_solution};
+use gltech_rust_check::validation::evaluate::{
     Metrics, PenaltyScore, ScoreOutcome, evaluate, penalty_score, score_report,
 };
-use gltech_rust_check::input::{read_instance_with_profile, read_solution};
-use gltech_rust_check::solver;
-use gltech_rust_check::validate::{SetDiagnostics, inspect_internal, inspect_official};
+use gltech_rust_check::validation::validate::{SetDiagnostics, inspect_internal, inspect_official};
 use serde::Serialize;
 use serde_json::json;
 

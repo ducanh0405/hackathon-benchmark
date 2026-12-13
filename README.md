@@ -2,6 +2,14 @@
 
 Khung kiểm và chấm layout cắt vải cho IT Hackathon 2026. Chạy từ thư mục chứa `Cargo.toml` bằng Rust stable. Trên Windows, dùng toolchain MSVC. Dataset train có thể nằm ngoài repo hoặc trong `data/train/`, thư mục Git bỏ qua.
 
+## Cấu trúc mã nguồn
+
+- `src/layout/` đọc input và định nghĩa `Instance`, `Shape`, `Placement` và `Solution`.
+- `src/validation/` xử lý hình học, kiểm layout và tính điểm.
+- `src/contest/` chứa quy tắc cuộc thi và định dạng JSON nộp bài.
+- `src/benchmark/` chứa runner, registry và giao diện solver.
+- `src/main.rs` là điểm vào CLI. `src/lib.rs` khai báo các module của thư viện.
+
 ## Chạy input và nghiệm mẫu
 
 ```powershell
@@ -33,7 +41,7 @@ cargo run --release -- export-official --input examples/contest_input.json --sol
 
 ## Benchmark và thời gian
 
-Cài `Solver` cho adapter, chuyển nghiệm thành `Solution` rồi đăng ký tại `registry()` trong `src/solver.rs`. Registry hiện trống. `list-solvers` trả `[]` và `bench` báo lỗi cấu hình cho đến khi đăng ký một adapter. `bench` mặc định dùng profile `contest` với ngân sách **120.000 ms** mỗi lượt. Dùng `--profile generic` cho benchmark mẫu hình học.
+Cài `Solver` cho adapter, chuyển nghiệm thành `Solution` rồi đăng ký tại `registry()` trong `src/benchmark/solver.rs`. Registry hiện trống. `list-solvers` trả `[]` và `bench` báo lỗi cấu hình cho đến khi đăng ký một adapter. `bench` mặc định dùng profile `contest` với ngân sách **120.000 ms** mỗi lượt. Dùng `--profile generic` cho benchmark mẫu hình học.
 
 ```powershell
 cargo run --release -- list-solvers
@@ -50,7 +58,7 @@ Adapter kiểm tra `SolveOptions.deadline`; runner dành trước `--safety-over
 
 Deadline hiện là **soft**: không có hard timeout, solver không bị ngắt. Solver chạy xong rồi runner mới đo. Nếu `solver_elapsed_ms` vượt ngân sách, dòng CSV có `status=timeout` và điểm chính thức bị phạt (WA = L × W). Kết quả muộn vẫn được chấm riêng ở các cột `overrun_ms`, `late_valid`, `late_complete_sets`, `late_waste_area_mm2`. Các cột `late_*` **không** vào tổng điểm. Solver treo vô hạn sẽ treo cả lượt `bench`; hard timeout bằng tiến trình con để sau.
 
-`SolveContext` (trong `src/solver.rs`) giữ nghiệm hợp lệ tốt nhất theo thời gian thực. `offer` kiểm tra nghiệm và chạy round-trip chính thức. `record_valid` ghi nghiệm đã kiểm. `should_stop` và `time_left` báo deadline. CSV có `first_valid_ms` và `incumbent_found_ms`. Mỗi cặp input–solver chạy đúng một lần.
+`SolveContext` (trong `src/benchmark/solver.rs`) giữ nghiệm hợp lệ tốt nhất theo thời gian thực. `offer` kiểm tra nghiệm và chạy round-trip chính thức. `record_valid` ghi nghiệm đã kiểm. `should_stop` và `time_left` báo deadline. CSV có `first_valid_ms` và `incumbent_found_ms`. Mỗi cặp input–solver chạy đúng một lần.
 
 JSON tổng hợp theo solver thêm `total_complete_sets`, `mean_utilization_ratio`, `solve_ms_mean/median/max`, `overrun_runs` và mảng `ranking` theo tổng WA (tổng chênh `< 0,01 mm²` cùng hạng).
 
@@ -58,7 +66,7 @@ JSON tổng hợp theo solver thêm `total_complete_sets`, `mean_utilization_rat
 
 `evaluate --scoring-mode strict` là mặc định: một vi phạm bất kỳ thì cả bài bị tính WA = L × W. `--scoring-mode drop-invalid` chỉ để chẩn đoán, đếm các bộ không bị liên đới vi phạm và cho `parity_verified: false`. Va chạm giữa hai bộ làm cả hai bộ bị liên đới. Tổng benchmark luôn theo `strict`.
 
-Validator dùng lưới đều 100 mm làm broad-phase. Hộp bao mỗi mảnh nới `0.5 + ε` mm mỗi phía và mảnh phủ quá 4096 ô được so với mọi mảnh khác. Lưới chỉ lọc cặp để nhanh hơn, không đổi kết quả hợp lệ; `BroadPhase::BruteForce` là bản đối chiếu O(N²) dùng trong test. `verify_official_roundtrip` và `verify_internal_roundtrip` (trong `contest_io`) kiểm tra lại đúng chuỗi JSON sẽ nộp.
+Validator dùng lưới đều 100 mm làm broad-phase. Hộp bao mỗi mảnh nới `0.5 + ε` mm mỗi phía và mảnh phủ quá 4096 ô được so với mọi mảnh khác. Lưới chỉ lọc cặp để nhanh hơn, không đổi kết quả hợp lệ; `BroadPhase::BruteForce` là bản đối chiếu O(N²) dùng trong test. `verify_official_roundtrip` và `verify_internal_roundtrip` (trong `src/contest/io.rs`) kiểm tra lại đúng chuỗi JSON sẽ nộp.
 
 ## Chấm bảo thủ và đối chiếu checker BTC
 

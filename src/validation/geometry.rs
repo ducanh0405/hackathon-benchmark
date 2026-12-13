@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use robust::{Coord, orient2d};
 
-use crate::model::{Point, Polygon};
+use crate::layout::model::{Point, Polygon};
 
 #[derive(Debug)]
 pub(crate) struct NumericError;

@@ -4,9 +4,9 @@ use std::fmt;
 
 use serde::Serialize;
 
-use crate::contest_rules::{ScoringMode, WA_TIE_MM2};
-use crate::model::Instance;
-use crate::validate::{ValidatedLayout, ValidationReport};
+use super::validate::{ValidatedLayout, ValidationReport};
+use crate::contest::rules::{ScoringMode, WA_TIE_MM2};
+use crate::layout::model::Instance;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Metrics {

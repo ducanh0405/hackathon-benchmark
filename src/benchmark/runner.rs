@@ -9,15 +9,17 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::contest_io::{encode_validated, parse_official};
-use crate::contest_rules::{MAX_WALL_TIME_MS, Profile};
-use crate::evaluate::{
+use super::solver::{Registry, SolveContext, SolveError, SolveOptions, SolverFactory};
+use crate::contest::io::{encode_validated, parse_official};
+use crate::contest::rules::{MAX_WALL_TIME_MS, Profile};
+use crate::layout::input::read_instance_with_profile;
+use crate::layout::model::{Instance, Solution};
+use crate::validation::evaluate::{
     Metrics, SCORE_POLICY, WasteTotal, compare_waste_totals, evaluate, penalty_score,
 };
-use crate::input::read_instance_with_profile;
-use crate::model::{Instance, Solution};
-use crate::solver::{Registry, SolveContext, SolveError, SolveOptions, SolverFactory};
-use crate::validate::{ValidationReport, inspect_internal, inspect_official};
+use crate::validation::validate::{
+    ValidatedLayout, ValidationReport, inspect_internal, inspect_official,
+};
 
 pub struct BenchConfig {
     pub input: PathBuf,
@@ -568,7 +570,7 @@ fn verify_candidate(
 fn check_report<'a>(
     report: ValidationReport<'a>,
     row: &mut Row<'_>,
-) -> Result<crate::validate::ValidatedLayout<'a>, CandidateError> {
+) -> Result<ValidatedLayout<'a>, CandidateError> {
     row.submitted_sets = Some(report.diagnostics.submitted_sets);
     row.sets_without_detected_violations =
         Some(report.diagnostics.sets_without_detected_violations);

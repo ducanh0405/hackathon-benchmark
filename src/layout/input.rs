@@ -9,11 +9,11 @@ use serde::de::{DeserializeOwned, MapAccess, Visitor, value::MapAccessDeserializ
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
-use crate::contest_rules::{self, Profile};
-use crate::geometry::{
+use super::model::{Circle, Instance, PieceType, Point, Polygon, Shape, Solution};
+use crate::contest::rules::{self as contest_rules, Profile};
+use crate::validation::geometry::{
     between, edges, finite_point, orientation, segments_intersect, signed_area, subtract,
 };
-use crate::model::{Circle, Instance, PieceType, Point, Polygon, Shape, Solution};
 
 #[derive(Debug, Serialize)]
 pub struct InputError {

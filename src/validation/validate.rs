@@ -4,13 +4,13 @@ use std::fmt;
 
 use serde::Serialize;
 
-use crate::contest_io::{OfficialPlacement, OfficialSolution, SetId};
-use crate::contest_rules::{GRID_CELL_MM, MAX_CELLS_PER_PIECE};
-use crate::geometry::{
+use super::geometry::{
     Bounds, FitError, PlacedShape, RigidTransform, Separation, all_pairs, candidate_pairs, edges,
     finite_point, fit_rigid, within_sheet,
 };
-use crate::model::{Instance, Placement, Shape, Solution};
+use crate::contest::io::{OfficialPlacement, OfficialSolution, SetId};
+use crate::contest::rules::{GRID_CELL_MM, MAX_CELLS_PER_PIECE};
+use crate::layout::model::{Instance, Placement, Point, Shape, Solution};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Location {
@@ -493,7 +493,7 @@ fn position(
 }
 
 fn checked_polygon(
-    vertices: Vec<crate::model::Point>,
+    vertices: Vec<Point>,
     location: &Location,
 ) -> Result<PlacedShape, ValidationError> {
     if !vertices.iter().copied().all(finite_point) || edges(&vertices).any(|(a, b)| a == b) {
