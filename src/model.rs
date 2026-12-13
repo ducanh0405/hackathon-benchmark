@@ -1,0 +1,93 @@
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+pub type Point = [f64; 2];
+
+#[derive(Debug, Serialize)]
+pub struct Instance {
+    #[serde(rename = "L")]
+    pub(crate) length_mm: f64,
+    #[serde(rename = "W")]
+    pub(crate) width_mm: f64,
+    pub(crate) pieces: Vec<PieceType>,
+    #[serde(skip)]
+    pub(crate) piece_indices: HashMap<String, usize>,
+    #[serde(skip)]
+    pub(crate) set_area_mm2: f64,
+}
+
+impl Instance {
+    pub fn length_mm(&self) -> f64 {
+        self.length_mm
+    }
+
+    pub fn width_mm(&self) -> f64 {
+        self.width_mm
+    }
+
+    pub fn pieces(&self) -> &[PieceType] {
+        &self.pieces
+    }
+
+    pub fn set_area_mm2(&self) -> f64 {
+        self.set_area_mm2
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct PieceType {
+    pub id: String,
+    pub quantity: u32,
+    #[serde(flatten)]
+    pub shape: Shape,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum Shape {
+    Polygon(Polygon),
+}
+
+#[derive(Debug, Serialize)]
+pub struct Polygon {
+    pub(crate) vertices: Vec<Point>,
+    #[serde(skip)]
+    pub(crate) local_vertices: Vec<Point>,
+}
+
+impl Polygon {
+    pub fn vertices(&self) -> &[Point] {
+        &self.vertices
+    }
+
+    pub fn anchor(&self) -> Point {
+        self.vertices[0]
+    }
+
+    pub fn local_vertices(&self) -> &[Point] {
+        &self.local_vertices
+    }
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Solution {
+    #[serde(deserialize_with = "crate::input::deserialize_objects")]
+    pub sets: Vec<PlacedSet>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacedSet {
+    #[serde(deserialize_with = "crate::input::deserialize_objects")]
+    pub placements: Vec<Placement>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Placement {
+    pub piece_id: String,
+    pub rotation_deg: f64,
+    pub translation_mm: Point,
+}
