@@ -41,7 +41,7 @@ fn normalize_validate_evaluate_and_list_solvers() {
     assert!(solvers.status.success());
     assert_eq!(
         serde_json::from_slice::<Value>(&solvers.stdout).unwrap(),
-        json!([])
+        json!(["blf", "blf_multistart", "greedy", "maxrects_bssf", "shelf"])
     );
 }
 
@@ -60,15 +60,15 @@ fn invalid_layout_reports_location_with_no_metrics() {
 }
 
 #[test]
-fn empty_production_registry_rejects_a_batch_without_creating_csv() {
+fn cli_bench_runs_built_in_solvers_and_writes_csv() {
     let temp = tempfile::tempdir().unwrap();
     let csv = temp.path().join("results.csv");
     let result = cli(&[
         "bench",
         "--input",
-        "examples/input.json",
+        "examples/contest_input.json",
         "--solver",
-        "all",
+        "shelf",
         "--seed",
         "42",
         "--time-limit-ms",
@@ -76,9 +76,12 @@ fn empty_production_registry_rejects_a_batch_without_creating_csv() {
         "--output",
         csv.to_str().unwrap(),
     ]);
-    assert_eq!(result.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&result.stderr).contains("no solvers are registered"));
-    assert!(!csv.exists());
+    assert!(
+        result.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(csv.exists());
 }
 
 #[test]

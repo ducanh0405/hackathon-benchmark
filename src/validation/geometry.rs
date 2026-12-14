@@ -7,7 +7,7 @@ use crate::layout::model::{Point, Polygon};
 #[derive(Debug)]
 pub(crate) struct NumericError;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Bounds {
     pub min: Point,
     pub max: Point,
@@ -198,6 +198,7 @@ fn polygon_separation(
     })
 }
 
+#[derive(Clone, Debug)]
 pub(crate) enum PlacedShape {
     Polygon(Vec<Point>),
     Circle { center: Point, radius: f64 },

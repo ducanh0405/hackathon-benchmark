@@ -209,5 +209,7 @@ impl Registry {
 }
 
 pub fn registry() -> Registry {
-    Registry::default()
+    let mut reg = Registry::default();
+    crate::solvers::register_all(&mut reg);
+    reg
 }
