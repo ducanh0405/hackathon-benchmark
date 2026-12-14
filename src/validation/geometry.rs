@@ -248,6 +248,103 @@ impl PlacedShape {
             }
         }
     }
+
+    /// Allocation-free boolean clearance check with edge-box pruning and immediate early exit.
+    pub fn clears(
+        &self,
+        my_bounds: Bounds,
+        other: &Self,
+        other_bounds: Bounds,
+        clearance: f64,
+    ) -> bool {
+        if my_bounds.clears(other_bounds, clearance) {
+            return true;
+        }
+        match (self, other) {
+            (
+                Self::Circle {
+                    center: a,
+                    radius: ra,
+                },
+                Self::Circle {
+                    center: b,
+                    radius: rb,
+                },
+            ) => {
+                let [dx, dy] = subtract(*a, *b);
+                matches!(
+                    classify_distance(dx.hypot(dy), ra + rb, clearance),
+                    Ok(Separation::Clear)
+                )
+            }
+            (Self::Polygon(vertices), Self::Circle { center, radius }) => {
+                polygon_clears_circle(vertices, my_bounds, *center, *radius, clearance)
+            }
+            (Self::Circle { center, radius }, Self::Polygon(vertices)) => {
+                polygon_clears_circle(vertices, other_bounds, *center, *radius, clearance)
+            }
+            (Self::Polygon(first), Self::Polygon(second)) => {
+                if my_bounds.contains(second[0]) && !matches!(contains(first, second[0]), Ok(false))
+                {
+                    return false;
+                }
+                if other_bounds.contains(first[0])
+                    && !matches!(contains(second, first[0]), Ok(false))
+                {
+                    return false;
+                }
+                for (a, b) in edges(first) {
+                    let ab = Bounds::of(&[a, b]);
+                    if ab.clears(other_bounds, clearance) {
+                        continue;
+                    }
+                    for (c, d) in edges(second) {
+                        let cd = Bounds::of(&[c, d]);
+                        if ab.clears(cd, clearance) {
+                            continue;
+                        }
+                        if !matches!(segments_intersect(a, b, c, d), Ok(false)) {
+                            return false;
+                        }
+                        if point_segment_distance(a, c, d).map_or(true, |dist| dist < clearance)
+                            || point_segment_distance(b, c, d).map_or(true, |dist| dist < clearance)
+                            || point_segment_distance(c, a, b).map_or(true, |dist| dist < clearance)
+                            || point_segment_distance(d, a, b).map_or(true, |dist| dist < clearance)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
+}
+
+fn polygon_clears_circle(
+    vertices: &[Point],
+    poly_bounds: Bounds,
+    center: Point,
+    radius: f64,
+    clearance: f64,
+) -> bool {
+    if poly_bounds.contains(center) && !matches!(contains(vertices, center), Ok(false)) {
+        return false;
+    }
+    let limit = radius + clearance;
+    let circle_box = Bounds {
+        min: [center[0], center[1]],
+        max: [center[0], center[1]],
+    };
+    for (a, b) in edges(vertices) {
+        if Bounds::of(&[a, b]).clears(circle_box, limit) {
+            continue;
+        }
+        if point_segment_distance(center, a, b).map_or(true, |dist| dist < limit) {
+            return false;
+        }
+    }
+    true
 }
 
 fn classify_distance(

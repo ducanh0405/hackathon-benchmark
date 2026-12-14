@@ -86,6 +86,7 @@ struct Row {
     status: String,
     validation_status: String,
     complete_sets: Option<usize>,
+    used_length_mm: Option<f64>,
     waste_area_mm2: Option<f64>,
     score_waste_area_mm2: Option<f64>,
     incumbent_path: Option<String>,
@@ -260,6 +261,79 @@ impl Solver for PublishingSolver {
         publish(&Solution::default());
         self.solve(instance, options)
     }
+}
+
+struct LengthPublishingSolver {
+    first_x: f64,
+    final_x: f64,
+}
+
+impl Solver for LengthPublishingSolver {
+    fn solve(&mut self, _: &Instance, _: SolveOptions) -> Result<Solution, SolveError> {
+        Ok(Solution {
+            sets: vec![PlacedSet {
+                placements: vec![Placement {
+                    piece_id: "c".to_owned(),
+                    rotation_deg: 0.0,
+                    translation_mm: [self.final_x, 1.0],
+                }],
+            }],
+        })
+    }
+
+    fn solve_with_incumbent(
+        &mut self,
+        instance: &Instance,
+        options: SolveOptions,
+        publish: &mut dyn FnMut(&Solution),
+    ) -> Result<Solution, SolveError> {
+        let final_solution = self.solve(instance, options)?;
+        let mut initial = final_solution.clone();
+        initial.sets[0].placements[0].translation_mm[0] = self.first_x;
+        publish(&initial);
+        Ok(final_solution)
+    }
+}
+
+fn run_length_comparison(factory: fn() -> Box<dyn Solver>) -> Row {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("input.json");
+    fs::write(
+        &input,
+        r#"{"L":20,"W":10,"pieces":[{"id":"c","quantity":1,"radius":1}]}"#,
+    )
+    .unwrap();
+    let mut registry = Registry::default();
+    registry.register("length", factory).unwrap();
+    let config = config(temp.path(), &input, &["length"]);
+    run(&config, &registry).unwrap();
+    rows(&config.output).pop().unwrap()
+}
+
+#[test]
+fn shorter_candidate_replaces_incumbent_with_same_set_count() {
+    let row = run_length_comparison(|| {
+        Box::new(LengthPublishingSolver {
+            first_x: 9.0,
+            final_x: 4.0,
+        })
+    });
+    assert_eq!(row.status, "ok");
+    assert_eq!(row.complete_sets, Some(1));
+    assert_eq!(row.used_length_mm, Some(5.0));
+}
+
+#[test]
+fn longer_candidate_keeps_incumbent_with_same_set_count() {
+    let row = run_length_comparison(|| {
+        Box::new(LengthPublishingSolver {
+            first_x: 4.0,
+            final_x: 9.0,
+        })
+    });
+    assert_eq!(row.status, "ok");
+    assert_eq!(row.complete_sets, Some(1));
+    assert_eq!(row.used_length_mm, Some(5.0));
 }
 
 struct OversizeSolver;

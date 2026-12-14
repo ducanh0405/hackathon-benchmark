@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use super::solver::{Registry, SolveContext, SolveError, SolveOptions, SolverFactory};
+use super::solver::{Registry, SolveError, SolveOptions, SolverFactory};
 use crate::contest::io::{encode_validated, parse_official};
 use crate::contest::rules::{MAX_WALL_TIME_MS, Profile};
 use crate::layout::input::read_instance_with_profile;
@@ -426,14 +426,12 @@ fn run_solver(
     };
     let mut incumbent = None;
     let mut stages = StageTimes::default();
-    let ctx = SolveContext::new(deadline);
     let attempt = catch_unwind(AssertUnwindSafe(|| {
         let mut publish = |solution: &Solution| {
             if Instant::now() <= deadline
                 && let Ok(candidate) = verify_candidate(instance, solution, &mut stages, row)
             {
-                ctx.record_valid(solution, candidate.metrics.complete_sets);
-                retain_best(&mut incumbent, candidate);
+                retain_best(&mut incumbent, candidate, row, started);
             }
         };
         factory().solve_with_incumbent(instance, SolveOptions { seed, deadline }, &mut publish)
@@ -468,8 +466,7 @@ fn run_solver(
             Ok(Ok(solution)) => match verify_candidate(instance, &solution, &mut stages, row) {
                 Ok(candidate) => {
                     row.validation_status = "valid";
-                    ctx.record_valid(&solution, candidate.metrics.complete_sets);
-                    retain_best(&mut incumbent, candidate);
+                    retain_best(&mut incumbent, candidate, row, started);
                 }
                 Err((status, code, message)) => {
                     row.validation_status = match status {
@@ -493,9 +490,6 @@ fn run_solver(
     row.validate_ms = stages.validate.map(milliseconds);
     row.serialize_ms = stages.serialize.map(milliseconds);
     row.evaluate_ms = stages.evaluate.map(milliseconds);
-    let snapshot = ctx.snapshot();
-    row.first_valid_ms = snapshot.first_valid_ms;
-    row.incumbent_found_ms = snapshot.best.map(|best| best.found_ms);
     incumbent
 }
 
@@ -504,12 +498,21 @@ struct Candidate {
     json: String,
 }
 
-fn retain_best(incumbent: &mut Option<Candidate>, candidate: Candidate) {
-    if incumbent
-        .as_ref()
-        .is_none_or(|best| candidate.metrics.complete_sets > best.metrics.complete_sets)
-    {
+fn retain_best(
+    incumbent: &mut Option<Candidate>,
+    candidate: Candidate,
+    row: &mut Row<'_>,
+    started: Instant,
+) {
+    let found_ms = milliseconds(started.elapsed());
+    row.first_valid_ms.get_or_insert(found_ms);
+    if incumbent.as_ref().is_none_or(|best| {
+        candidate.metrics.complete_sets > best.metrics.complete_sets
+            || (candidate.metrics.complete_sets == best.metrics.complete_sets
+                && candidate.metrics.used_length_mm < best.metrics.used_length_mm - 1e-6)
+    }) {
         *incumbent = Some(candidate);
+        row.incumbent_found_ms = Some(found_ms);
     }
 }
 

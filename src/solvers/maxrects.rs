@@ -4,7 +4,7 @@ use crate::benchmark::solver::{SolveError, SolveOptions, Solver};
 use crate::layout::model::{Instance, PlacedSet, Solution};
 
 use super::common::{
-    CARDINAL_ANGLES, Orientation, PieceSpec, SOLVER_GAP_MM, anchor_for_box_origin,
+    CARDINAL_ANGLES, DEADLINE_GUARD, Orientation, PieceSpec, SOLVER_GAP_MM, anchor_for_box_origin,
     expand_set_specs, make_placement, pack_incremental_sets,
 };
 
@@ -180,26 +180,41 @@ impl Solver for MaxRectsSolver {
         options: SolveOptions,
         publish: &mut dyn FnMut(&Solution),
     ) -> Result<Solution, SolveError> {
+        Ok(Self::pack(
+            instance,
+            options.deadline,
+            options.deadline,
+            publish,
+        ))
+    }
+}
+
+impl MaxRectsSolver {
+    pub(crate) fn warm_start(instance: &Instance, cutoff: Instant) -> Solution {
+        Self::pack(instance, cutoff + DEADLINE_GUARD, cutoff, &mut |_| {})
+    }
+
+    fn pack(
+        instance: &Instance,
+        deadline: Instant,
+        cutoff: Instant,
+        publish: &mut dyn FnMut(&Solution),
+    ) -> Solution {
         let specs = expand_set_specs(instance, &CARDINAL_ANGLES);
         let mut state = MaxRectsState::new(instance.length_mm(), instance.width_mm());
 
-        Ok(pack_incremental_sets(
-            instance,
-            options.deadline,
-            publish,
-            |deadline| {
-                let mut trial = state.clone();
-                let mut placements = Vec::with_capacity(specs.len());
-                for spec in &specs {
-                    if Instant::now() >= deadline {
-                        return None;
-                    }
-                    let (angle_deg, translation_mm) = trial.place_bssf(spec)?;
-                    placements.push(make_placement(&spec.piece.id, angle_deg, translation_mm));
+        pack_incremental_sets(instance, deadline, publish, |_| {
+            let mut trial = state.clone();
+            let mut placements = Vec::with_capacity(specs.len());
+            for spec in &specs {
+                if Instant::now() >= cutoff {
+                    return None;
                 }
-                state = trial;
-                Some(PlacedSet { placements })
-            },
-        ))
+                let (angle_deg, translation_mm) = trial.place_bssf(spec)?;
+                placements.push(make_placement(&spec.piece.id, angle_deg, translation_mm));
+            }
+            state = trial;
+            Some(PlacedSet { placements })
+        })
     }
 }

@@ -1,11 +1,19 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::contest::rules::GAP_MM;
 use crate::layout::model::{Instance, PieceType, PlacedSet, Placement, Point, Shape, Solution};
-use crate::validation::geometry::{Bounds, PlacedShape, RigidTransform, Separation, within_sheet};
+use crate::validation::geometry::{Bounds, PlacedShape, RigidTransform};
 
 /// Small safety margin above `GAP_MM` to absorb floating-point rounding on export.
-pub(crate) const SOLVER_GAP_MM: f64 = GAP_MM + 1e-6;
+pub(crate) const SOLVER_GAP_MM: f64 = GAP_MM + 1e-5;
+
+/// Stop searching before `deadline` so final verification/return never trips `elapsed > budget`.
+pub(crate) const DEADLINE_GUARD: Duration = Duration::from_millis(200);
+
+#[inline]
+pub(crate) fn past_deadline(deadline: Instant) -> bool {
+    Instant::now() + DEADLINE_GUARD >= deadline
+}
 
 pub(crate) const CARDINAL_ANGLES: [f64; 4] = [0.0, 90.0, 180.0, 270.0];
 pub(crate) const FINE_ANGLES: [f64; 8] = [0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0];
@@ -16,10 +24,13 @@ pub(crate) struct Orientation {
     pub local_bounds: Bounds,
     pub width: f64,
     pub height: f64,
+    /// Pre-rotated polygon vertices shifted so `local_bounds.min` sits at `(0, 0)`.
+    pub shifted_points: Vec<Point>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct PieceSpec<'a> {
+    pub piece_idx: usize,
     pub piece: &'a PieceType,
     pub area: f64,
     pub orientations: Vec<Orientation>,
@@ -49,6 +60,7 @@ pub(crate) fn piece_orientations(piece: &PieceType, angles: &[f64]) -> Vec<Orien
                 local_bounds,
                 width: 2.0 * r,
                 height: 2.0 * r,
+                shifted_points: Vec::new(),
             }]
         }
         Shape::Polygon(polygon) => angles
@@ -61,11 +73,16 @@ pub(crate) fn piece_orientations(piece: &PieceType, angles: &[f64]) -> Vec<Orien
                     .map(|&p| transform.apply(p))
                     .collect();
                 let local_bounds = Bounds::of(&points);
+                let shifted_points = points
+                    .into_iter()
+                    .map(|[x, y]| [x - local_bounds.min[0], y - local_bounds.min[1]])
+                    .collect();
                 Some(Orientation {
                     angle_deg,
                     local_bounds,
                     width: local_bounds.max[0] - local_bounds.min[0],
                     height: local_bounds.max[1] - local_bounds.min[1],
+                    shifted_points,
                 })
             })
             .collect(),
@@ -91,11 +108,12 @@ pub(crate) fn piece_area(piece: &PieceType) -> f64 {
 /// Expand all piece types in one set according to their `quantity`, sorted by descending area.
 pub(crate) fn expand_set_specs<'a>(instance: &'a Instance, angles: &[f64]) -> Vec<PieceSpec<'a>> {
     let mut specs = Vec::new();
-    for piece in instance.pieces() {
+    for (piece_idx, piece) in instance.pieces().iter().enumerate() {
         let area = piece_area(piece);
         let orientations = piece_orientations(piece, angles);
         for _ in 0..piece.quantity {
             specs.push(PieceSpec {
+                piece_idx,
                 piece,
                 area,
                 orientations: orientations.clone(),
@@ -143,30 +161,6 @@ pub(crate) fn build_placed_shape(
     Some((shape, bounds))
 }
 
-/// Check whether a candidate `PlacedShape` fits inside the sheet and clears all placed shapes.
-pub(crate) fn fits_without_collision(
-    shape: &PlacedShape,
-    bounds: Bounds,
-    sheet_l: f64,
-    sheet_w: f64,
-    placed: &[(PlacedShape, Bounds)],
-    clearance: f64,
-) -> bool {
-    if !within_sheet(bounds, sheet_l, sheet_w, 0.0) {
-        return false;
-    }
-    for (other_shape, other_bounds) in placed {
-        if bounds.clears(*other_bounds, clearance) {
-            continue;
-        }
-        match shape.separation(other_shape, clearance) {
-            Ok(Separation::Clear) => {}
-            _ => return false,
-        }
-    }
-    true
-}
-
 /// Check whether two AABBs overlap when inflated by `gap` (i.e. closer than `gap`).
 pub(crate) fn aabbs_conflict(a: Bounds, b: Bounds, gap: f64) -> bool {
     !(a.max[0] + gap <= b.min[0]
@@ -188,14 +182,22 @@ where
 {
     let upper = upper_bound_sets(instance);
     let mut solution = Solution::default();
+    let mut dirty = false;
     for _ in 0..upper {
-        if Instant::now() >= deadline {
+        if past_deadline(deadline) {
             break;
         }
         let Some(set) = pack_next_set(deadline) else {
             break;
         };
         solution.sets.push(set);
+        dirty = true;
+        if (solution.sets.len() == 1 || solution.sets.len() % 4 == 0) && !past_deadline(deadline) {
+            publish(&solution);
+            dirty = false;
+        }
+    }
+    if dirty && !past_deadline(deadline) {
         publish(&solution);
     }
     solution

@@ -41,7 +41,15 @@ fn normalize_validate_evaluate_and_list_solvers() {
     assert!(solvers.status.success());
     assert_eq!(
         serde_json::from_slice::<Value>(&solvers.stdout).unwrap(),
-        json!(["blf", "blf_multistart", "greedy", "maxrects_bssf", "shelf"])
+        json!([
+            "blf",
+            "blf_multistart",
+            "blf_nfp",
+            "greedy",
+            "maxrects_bssf",
+            "shelf",
+            "sparrow"
+        ])
     );
 }
 

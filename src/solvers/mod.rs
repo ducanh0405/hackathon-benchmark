@@ -2,14 +2,18 @@ pub mod blf;
 mod common;
 pub mod greedy;
 pub mod maxrects;
+pub mod nfp;
 pub mod shelf;
+pub mod sparrow;
 
 use crate::benchmark::solver::Registry;
 
 pub use blf::{BlfMultiStartSolver, BlfSolver};
 pub use greedy::GreedySolver;
 pub use maxrects::MaxRectsSolver;
+pub use nfp::BlfNfpSolver;
 pub use shelf::ShelfSolver;
+pub use sparrow::SparrowSolver;
 
 /// Register all built-in solvers in the production registry.
 pub fn register_all(registry: &mut Registry) {
@@ -27,5 +31,11 @@ pub fn register_all(registry: &mut Registry) {
         .expect("unique solver name");
     registry
         .register("blf_multistart", || Box::new(BlfMultiStartSolver))
+        .expect("unique solver name");
+    registry
+        .register("blf_nfp", || Box::new(BlfNfpSolver))
+        .expect("unique solver name");
+    registry
+        .register("sparrow", || Box::new(SparrowSolver))
         .expect("unique solver name");
 }

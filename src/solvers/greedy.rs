@@ -6,7 +6,7 @@ use crate::validation::geometry::Bounds;
 
 use super::common::{
     CARDINAL_ANGLES, Orientation, PieceSpec, SOLVER_GAP_MM, aabbs_conflict, anchor_for_box_origin,
-    expand_set_specs, make_placement, pack_incremental_sets,
+    expand_set_specs, make_placement, pack_incremental_sets, past_deadline,
 };
 
 #[derive(Clone)]
@@ -43,11 +43,14 @@ impl GreedyState {
         (xs, ys)
     }
 
-    fn place_piece(&mut self, spec: &PieceSpec<'_>) -> Option<(f64, [f64; 2])> {
+    fn place_piece(&mut self, spec: &PieceSpec<'_>, deadline: Instant) -> Option<(f64, [f64; 2])> {
         let (xs, ys) = self.candidate_coords();
         let mut best: Option<(f64, f64, f64, Bounds, &Orientation)> = None;
 
         for &x in &xs {
+            if past_deadline(deadline) {
+                return None;
+            }
             for orient in &spec.orientations {
                 if x + orient.width > self.sheet_l {
                     continue;
@@ -125,10 +128,10 @@ impl Solver for GreedySolver {
                 let mut trial = state.clone();
                 let mut placements = Vec::with_capacity(specs.len());
                 for spec in &specs {
-                    if Instant::now() >= deadline {
+                    if past_deadline(deadline) {
                         return None;
                     }
-                    let (angle_deg, translation_mm) = trial.place_piece(spec)?;
+                    let (angle_deg, translation_mm) = trial.place_piece(spec, deadline)?;
                     placements.push(make_placement(&spec.piece.id, angle_deg, translation_mm));
                 }
                 state = trial;
