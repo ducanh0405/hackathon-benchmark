@@ -5,7 +5,9 @@ param(
     [int]$Limit = 0,
     [ValidateRange(301, 120000)]
     [int]$TimeLimitMs = 15000,
-    [uint64]$Seed = 42
+    [uint64]$Seed = 42,
+    [ValidateSet('sparrow', 'hpfn')]
+    [string]$Solver = 'sparrow'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -26,7 +28,7 @@ if ($Limit -gt 0) {
 }
 
 $runId = '{0}-{1}' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), [guid]::NewGuid().ToString('N').Substring(0, 8)
-$reportDir = Join-Path $PSScriptRoot "results/sparrow-$runId"
+$reportDir = Join-Path $PSScriptRoot "results/$Solver-$runId"
 $null = New-Item -Path $reportDir -ItemType Directory
 
 $failed = 0
@@ -36,7 +38,7 @@ for ($i = 0; $i -lt $inputs.Count; $i++) {
     $csv = Join-Path $reportDir ($file.BaseName + '.csv')
     $arguments = @(
         'bench', '--profile', 'contest', '--input', $file.FullName,
-        '--solver', 'sparrow', '--seed', $Seed, '--time-limit-ms', $TimeLimitMs,
+        '--solver', $Solver, '--seed', $Seed, '--time-limit-ms', $TimeLimitMs,
         '--safety-overhead-ms', 300, '--output', $csv
     )
 
