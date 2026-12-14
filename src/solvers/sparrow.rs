@@ -16,7 +16,7 @@ use sparrow::consts::LBF_SAMPLE_CONFIG;
 use sparrow::eval::{lbf_evaluator::LBFEvaluator, sample_eval::SampleEval};
 use sparrow::optimizer::separator::Separator;
 use sparrow::sample::search::search_placement;
-use sparrow::util::listener::{ReportType, SolutionListener};
+use sparrow::util::listener::{DummySolListener, ReportType, SolutionListener};
 use sparrow::util::terminator::Terminator;
 
 use super::blf::BlfSolver;
@@ -453,17 +453,11 @@ fn search_target(
     if deadline.kill() {
         return f32::INFINITY;
     }
-    let config = DEFAULT_SPARROW_CONFIG;
-    let importer = Importer::new(
-        config.cde_config,
-        config.poly_simpl_tolerance,
-        config.narrow_concavity_cutoff_ratio,
-    );
-    let Ok(instance) = import_instance(&importer, &input) else {
+    let Some(instance) = import_target(&input) else {
         return f32::INFINITY;
     };
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
-    let Some(mut problem) = construct(instance, max_width, &mut rng, &deadline) else {
+    let Some(mut problem) = construct(instance, max_width, max_width, &mut rng, &deadline) else {
         return f32::INFINITY;
     };
     listener.report(ReportType::ExplFeas, &problem.save());
@@ -473,7 +467,7 @@ fn search_target(
 
     // This target fits as soon as collisions at the sheet length are resolved.
     // Shrinking the strip further cannot increase the count for this target.
-    let mut settings = config.expl_cfg.separator_config;
+    let mut settings = DEFAULT_SPARROW_CONFIG.expl_cfg.separator_config;
     settings.iter_no_imprv_limit =
         tier.iteration_limit(deadline.end.saturating_duration_since(Instant::now()));
     let mut separator = Separator::new(problem, rng, settings);
@@ -485,14 +479,25 @@ fn search_target(
     best_loss
 }
 
+fn import_target(input: &ExtSPInstance) -> Option<SPInstance> {
+    let config = DEFAULT_SPARROW_CONFIG;
+    let importer = Importer::new(
+        config.cde_config,
+        config.poly_simpl_tolerance,
+        config.narrow_concavity_cutoff_ratio,
+    );
+    import_instance(&importer, input).ok()
+}
+
 fn construct(
     instance: SPInstance,
+    start_width: f32,
     max_width: f32,
     rng: &mut Xoshiro256PlusPlus,
     deadline: &SearchDeadline,
 ) -> Option<SPProblem> {
     let mut problem = SPProblem::new(instance.clone()).ok()?;
-    problem.change_strip_width(max_width).ok()?;
+    problem.change_strip_width(start_width).ok()?;
     let mut order: Vec<_> = (0..instance.items.len()).collect();
     order.sort_by(|&a, &b| {
         let size = |idx| {
@@ -595,6 +600,164 @@ fn reconstruct(
             .push(make_placement(&piece.id, angle, translation));
     }
     Some(Solution { sets })
+}
+
+pub(crate) struct CellLayout {
+    pub(crate) sets: Vec<PlacedSet>,
+    pub(crate) used_length_mm: f64,
+}
+
+pub(crate) fn solve_strip_cell(
+    instance: &Instance,
+    k_sets: usize,
+    seed: u64,
+    deadline: Instant,
+    cancelled: Arc<AtomicBool>,
+) -> Option<CellLayout> {
+    let (reports, candidates) = mpsc::channel();
+    let _cancel_on_exit = CancelOnDrop(Arc::clone(&cancelled));
+    let deadline = SearchDeadline {
+        end: deadline,
+        cancelled,
+    };
+    if k_sets == 0 || deadline.kill() {
+        return None;
+    }
+
+    // Cells are repeated on tight boundaries, so use the larger reconstruction margin.
+    let gap = RETRY_ITEM_SEPARATION;
+    let input = target_instance(instance, k_sets, gap, RotationTier::Continuous)?;
+    let max_width = strip_extent(instance.length_mm(), gap);
+    let worker_deadline = deadline.clone();
+    thread::Builder::new()
+        .name("sparrow-cell".into())
+        .spawn(move || search_strip_cell(input, max_width, seed, &worker_deadline, reports))
+        .ok()?;
+
+    let mut best = None::<CellLayout>;
+    while !deadline.kill() {
+        let wait = deadline
+            .end
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(20));
+        match candidates.recv_timeout(wait) {
+            Ok(candidate) => {
+                if let Some(cell) = reconstruct(instance, &candidate, k_sets, deadline.end, gap)
+                    .and_then(|solution| normalized_cell(instance, solution))
+                    && best
+                        .as_ref()
+                        .is_none_or(|best| cell.used_length_mm < best.used_length_mm)
+                {
+                    best = Some(cell);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    best
+}
+
+fn search_strip_cell(
+    input: ExtSPInstance,
+    max_width: f32,
+    seed: u64,
+    deadline: &SearchDeadline,
+    reports: Sender<SPSolution>,
+) {
+    if deadline.kill() {
+        return;
+    }
+    let Some(instance) = import_target(&input) else {
+        return;
+    };
+    let mut low = instance.base_strip.width;
+    let largest_diameter = instance
+        .items
+        .iter()
+        .map(|(item, _)| item.shape_cd().diameter())
+        .fold(0.0, f32::max);
+    let start_width = (low * 1.6).max(largest_diameter * 1.1).min(max_width);
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+    let Some(problem) = construct(instance, start_width, max_width, &mut rng, deadline) else {
+        return;
+    };
+    let mut best = problem.save();
+    if deadline.kill() || reports.send(best.clone()).is_err() {
+        return;
+    }
+
+    let mut high = best.strip_width();
+    let mut settings = DEFAULT_SPARROW_CONFIG.expl_cfg.separator_config;
+    settings.iter_no_imprv_limit = 20;
+    settings.strike_limit = 1;
+    let mut separator = Separator::new(problem, rng, settings);
+    for _ in 0..12 {
+        if deadline.kill() || high - low <= 0.2 {
+            break;
+        }
+        // Close an interior slice, then let Sparrow separate overlapping pieces.
+        // A miss bounds subsequent probes without discarding the last feasible cell.
+        let narrower = (high - (high * 0.04).min((high - low) / 2.0)).min(max_width);
+        if narrower <= low || narrower >= high {
+            break;
+        }
+        separator.prob.restore(&best);
+        if separator.change_strip_width(narrower, None).is_err() || deadline.kill() {
+            break;
+        }
+        let (candidate, collisions) = separator.separate(deadline, &mut DummySolListener);
+        if collisions.get_total_loss() == 0.0 {
+            high = narrower;
+            best = candidate;
+            if deadline.kill() || reports.send(best.clone()).is_err() {
+                break;
+            }
+        } else {
+            low = narrower;
+        }
+    }
+}
+
+fn normalized_cell(instance: &Instance, mut solution: Solution) -> Option<CellLayout> {
+    let mut min_x = f64::INFINITY;
+    let mut leftmost = 0;
+    let mut leftmost_anchor_x = 0.0;
+    for (index, pose) in solution
+        .sets
+        .iter()
+        .flat_map(|set| &set.placements)
+        .enumerate()
+    {
+        let piece = &instance.pieces()[*instance.piece_indices.get(&pose.piece_id)?];
+        let (_, local) = build_placed_shape(piece, pose.rotation_deg, [0.0, 0.0])?;
+        let left = pose.translation_mm[0] + local.min[0];
+        if left < min_x {
+            min_x = left;
+            leftmost = index;
+            leftmost_anchor_x = -local.min[0];
+        }
+    }
+    if !min_x.is_finite() {
+        return None;
+    }
+    for (index, pose) in solution
+        .sets
+        .iter_mut()
+        .flat_map(|set| &mut set.placements)
+        .enumerate()
+    {
+        pose.translation_mm[0] = if index == leftmost {
+            leftmost_anchor_x
+        } else {
+            pose.translation_mm[0] - min_x
+        };
+    }
+    let report = verify_internal_roundtrip(instance, &solution).ok()?;
+    Some(CellLayout {
+        sets: solution.sets,
+        used_length_mm: report.metrics.used_length_mm,
+    })
 }
 
 #[cfg(test)]

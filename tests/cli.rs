@@ -46,6 +46,7 @@ fn normalize_validate_evaluate_and_list_solvers() {
             "blf_multistart",
             "blf_nfp",
             "greedy",
+            "hpfn",
             "maxrects_bssf",
             "shelf",
             "sparrow"

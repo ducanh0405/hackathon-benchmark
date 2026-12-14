@@ -25,6 +25,7 @@ fn all_registered_solvers_produce_valid_roundtrip_solutions_on_mixed_contest_inp
             "blf_multistart",
             "blf_nfp",
             "greedy",
+            "hpfn",
             "maxrects_bssf",
             "shelf",
             "sparrow"
@@ -37,6 +38,7 @@ fn all_registered_solvers_produce_valid_roundtrip_solutions_on_mixed_contest_inp
                 as Box<dyn gltech_rust_check::solver::Solver>,
             "maxrects_bssf" => Box::new(gltech_rust_check::solvers::MaxRectsSolver),
             "greedy" => Box::new(gltech_rust_check::solvers::GreedySolver),
+            "hpfn" => Box::new(gltech_rust_check::solvers::HpfnSolver),
             "blf" => Box::new(gltech_rust_check::solvers::BlfSolver),
             "blf_multistart" => Box::new(gltech_rust_check::solvers::BlfMultiStartSolver),
             "blf_nfp" => Box::new(gltech_rust_check::solvers::BlfNfpSolver),
