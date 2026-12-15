@@ -3,6 +3,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
+use super::affinity::RustLaneResources;
 use super::common::{
     DEADLINE_GUARD, SOLVER_GAP_MM, build_placed_shape, past_deadline, upper_bound_sets,
 };
@@ -37,35 +38,42 @@ impl Solver for HpfnSolver {
         options: SolveOptions,
         publish: &mut dyn FnMut(&Solution),
     ) -> Result<Solution, SolveError> {
-        Ok(solve_hpfn(instance, options, None, &mut |solution, _| {
-            publish(solution)
-        }))
+        Ok(solve_hpfn(
+            instance,
+            options,
+            None,
+            None,
+            &mut |solution, _| publish(solution),
+        ))
     }
 }
 
-// The hybrid coordinator will call this entry point in the next integration step.
-#[allow(
-    dead_code,
-    reason = "lane entry point for the upcoming hybrid coordinator"
-)]
 pub(crate) fn run_hpfn_with_shared(
     instance: &Instance,
     options: SolveOptions,
     shared: Arc<SharedIncumbent>,
     reports: SyncSender<Solution>,
+    resources: RustLaneResources,
 ) {
-    solve_hpfn(instance, options, Some(&shared), &mut |solution, length| {
-        if shared.try_accept_verified(solution.clone(), length) {
-            // A full notification queue cannot displace the shared incumbent.
-            let _ = reports.try_send(solution.clone());
-        }
-    });
+    solve_hpfn(
+        instance,
+        options,
+        Some(&shared),
+        Some(resources),
+        &mut |solution, length| {
+            if shared.try_accept_verified(solution.clone(), length) {
+                // A full notification queue cannot displace the shared incumbent.
+                let _ = reports.try_send(solution.clone());
+            }
+        },
+    );
 }
 
 fn solve_hpfn(
     instance: &Instance,
     options: SolveOptions,
     shared: Option<&SharedIncumbent>,
+    resources: Option<RustLaneResources>,
     publish: &mut dyn FnMut(&Solution, f64),
 ) -> Solution {
     let stopped = || shared.is_some_and(SharedIncumbent::is_cancelled);
@@ -114,6 +122,7 @@ fn solve_hpfn(
                 cell_end,
                 shared.new_attempt_stop(),
                 stopped,
+                resources,
             )
         } else {
             solve_strip_cell(
@@ -814,6 +823,7 @@ mod tests {
             },
             Arc::clone(&shared),
             reports,
+            RustLaneResources::unpinned(3),
         );
         let report = verify_internal_roundtrip(&instance, &candidates.try_recv().unwrap()).unwrap();
         assert_eq!(report.metrics.complete_sets, 1);

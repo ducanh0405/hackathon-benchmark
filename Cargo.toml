@@ -16,4 +16,5 @@ sparrow = { git = "https://github.com/JeroenGar/sparrow", rev = "6186a79ecc33ba7
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
+rayon = "1.12"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }

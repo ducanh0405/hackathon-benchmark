@@ -14,7 +14,7 @@ pub struct SolveOptions {
     pub deadline: Instant,
 }
 
-fn is_improvement(sets: usize, length: f64, best_sets: usize, best_length: f64) -> bool {
+pub(crate) fn is_improvement(sets: usize, length: f64, best_sets: usize, best_length: f64) -> bool {
     sets > best_sets || (sets == best_sets && length < best_length - 1e-6)
 }
 
@@ -48,6 +48,10 @@ impl SharedIncumbent {
         self.cancel_all.load(Ordering::Acquire)
     }
 
+    pub fn cancel(&self) {
+        self.cancel_all.store(true, Ordering::Release);
+    }
+
     /// A fresh stop flag owned by a single attempt. Its cleanup can set it freely.
     pub fn new_attempt_stop(&self) -> Arc<AtomicBool> {
         Arc::new(AtomicBool::new(self.is_cancelled()))
@@ -70,7 +74,7 @@ impl SharedIncumbent {
         self.best_sets.store(sets, Ordering::Release);
         let remaining_area = self.sheet_area_mm2 - sets as f64 * self.set_area_mm2;
         if sets >= self.upper_bound || remaining_area < 1.03 * self.set_area_mm2 {
-            self.cancel_all.store(true, Ordering::Release);
+            self.cancel();
         }
         true
     }

@@ -14,7 +14,8 @@ import packingsolver.irregular as psi
 ROTATIONS = {
     "R2": [(float(a), float(a), False) for a in range(0, 360, 180)],
     "R4": [(float(a), float(a), False) for a in range(0, 360, 90)],
-    "R360D": [(float(a), float(a), False) for a in range(0, 360, 15)],
+    "R360D": [(float(a), float(a), False) for a in range(360)],
+    "R360D15": [(float(a), float(a), False) for a in range(0, 360, 15)],
     "R360C": [(0.0, 360.0, False)],
 }
 CIRCLE_SIDES = 64

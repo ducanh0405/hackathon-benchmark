@@ -41,7 +41,9 @@ cargo run --release -- export-official --input examples/contest_input.json --sol
 
 ## Benchmark và thời gian
 
-Cài `Solver` cho adapter, chuyển nghiệm thành `Solution` rồi đăng ký tại `registry()` trong `src/benchmark/solver.rs`. Registry hiện trống. `list-solvers` trả `[]` và `bench` báo lỗi cấu hình cho đến khi đăng ký một adapter. `bench` mặc định dùng profile `contest` với ngân sách **120.000 ms** mỗi lượt. Dùng `--profile generic` cho benchmark mẫu hình học.
+`list-solvers` liệt kê các solver đã đăng ký trong `src/solvers/mod.rs`. `bench` mặc định dùng profile `contest` với ngân sách **120.000 ms** mỗi lượt. Dùng `--profile generic` cho benchmark mẫu hình học.
+
+`--solver hybrid` tự chọn 1, 2 hoặc 3 làn với các ngưỡng 4 và 12 CPU logic. Dùng `HYBRID_MAX_CPUS=6` để đo cấu hình 4 CPU PackingSolver + 2 CPU HPFN/Sparrow trên Windows. `HYBRID_LANES` nhận 1, 2 hoặc 3 trong giới hạn số CPU khả dụng. Hybrid dùng HPFN → Sparrow khi thiếu Python hoặc `packingsolver==0.1.1397`. Cài package từ `python/requirements.txt` vào `.venv` hoặc chỉ định Python bằng `PACKINGSOLVER_PYTHON`.
 
 ```powershell
 cargo run --release -- list-solvers

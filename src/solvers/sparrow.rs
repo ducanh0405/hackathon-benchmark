@@ -11,10 +11,16 @@ use jagua_rs::io::import::Importer;
 use jagua_rs::probs::spp::entities::{SPInstance, SPPlacement, SPProblem, SPSolution};
 use jagua_rs::probs::spp::io::ext_repr::{ExtItem as DemandItem, ExtSPInstance};
 use jagua_rs::probs::spp::io::import_instance;
+#[cfg(windows)]
+use rand::Rng;
 use rand::{SeedableRng, rngs::Xoshiro256PlusPlus};
 use sparrow::config::DEFAULT_SPARROW_CONFIG;
+#[cfg(windows)]
+use sparrow::config::{CompressionConfig, ExplorationConfig};
 use sparrow::consts::LBF_SAMPLE_CONFIG;
 use sparrow::eval::{lbf_evaluator::LBFEvaluator, sample_eval::SampleEval};
+#[cfg(windows)]
+use sparrow::optimizer::{compress::compression_phase, explore::exploration_phase};
 use sparrow::optimizer::{optimize, separator::Separator};
 use sparrow::sample::search::search_placement;
 use sparrow::util::listener::{
@@ -22,6 +28,7 @@ use sparrow::util::listener::{
 };
 use sparrow::util::terminator::Terminator;
 
+use super::affinity::RustLaneResources;
 use super::blf::BlfSolver;
 use super::common::{
     DEADLINE_GUARD, build_placed_shape, make_placement, past_deadline, upper_bound_sets,
@@ -134,7 +141,7 @@ impl Solver for SparrowSolver {
                             instance,
                             options.seed,
                             search_end,
-                            MAX_WORKERS,
+                            RustLaneResources::unpinned(MAX_WORKERS),
                             lane_shared,
                             reports,
                         )
@@ -164,12 +171,12 @@ pub(crate) fn run_sparrow_lane(
     instance: &Instance,
     seed: u64,
     deadline: Instant,
-    n_workers: usize,
+    mut resources: RustLaneResources,
     shared: Arc<SharedIncumbent>,
     reports: SyncSender<Solution>,
 ) {
     let upper = upper_bound_sets(instance);
-    let n_workers = n_workers.clamp(1, MAX_WORKERS);
+    resources.n_workers = resources.n_workers.clamp(1, MAX_WORKERS);
     let mut tier = RotationTier::Discrete4;
     loop {
         let now = Instant::now();
@@ -190,7 +197,7 @@ pub(crate) fn run_sparrow_lane(
             seed.wrapping_add(best as u64),
             &stop,
             tier,
-            n_workers,
+            resources,
         ) {
             if shared.try_accept_verified(solution.clone(), length) {
                 // The shared incumbent is authoritative even if a notification is coalesced.
@@ -277,7 +284,7 @@ fn find_target(
     seed: u64,
     stop: &AttemptDeadline,
     tier: RotationTier,
-    n_workers: usize,
+    resources: RustLaneResources,
 ) -> Option<(Solution, f64)> {
     let (reports, candidates) = mpsc::sync_channel(1);
     let (rejections, feedback) = mpsc::channel();
@@ -298,7 +305,8 @@ fn find_target(
                 stop: worker_stop,
                 max_report_width: f64::from(max_width) + f64::from(max_width) * 2e-5,
             };
-            search_target(input, max_width, seed, tier, n_workers, listener);
+            resources.pin();
+            search_target(input, max_width, seed, tier, resources, listener);
         })
         .ok()?;
 
@@ -453,14 +461,20 @@ fn search_target(
     max_width: f32,
     seed: u64,
     tier: RotationTier,
-    n_workers: usize,
+    resources: RustLaneResources,
     mut listener: CandidateListener,
 ) {
     let mut stop = listener.stop.clone();
     if stop.kill() {
         return;
     }
-    let Some(instance) = import_target(&input) else {
+    #[cfg(windows)]
+    let pool = resources.thread_pool();
+    #[cfg(windows)]
+    let imported = import_with_pool(&input, pool.as_ref());
+    #[cfg(not(windows))]
+    let imported = import_target(&input);
+    let Some(instance) = imported else {
         return;
     };
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
@@ -483,13 +497,26 @@ fn search_target(
         &mut config.expl_cfg.separator_config,
         &mut config.cmpr_cfg.separator_config,
     ] {
-        settings.n_workers = n_workers;
+        settings.n_workers = resources.n_workers;
         settings.iter_no_imprv_limit = settings
             .iter_no_imprv_limit
             .min(tier.iteration_limit(remaining));
     }
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-        optimize(
+        #[cfg(windows)]
+        if let Some(pool) = pool {
+            optimize_on_pool(
+                problem,
+                rng,
+                &mut listener,
+                &mut stop,
+                &config.expl_cfg,
+                &config.cmpr_cfg,
+                pool,
+            );
+            return;
+        }
+        let _ = optimize(
             instance,
             rng,
             &mut listener,
@@ -497,11 +524,46 @@ fn search_target(
             &config.expl_cfg,
             &config.cmpr_cfg,
             Some(&initial),
-        )
+        );
     })) && !payload.is::<StopOptimization>()
     {
         resume_unwind(payload);
     }
+}
+
+/// The upstream optimizer owns its Rayon pools. Use its public phases when
+/// Hybrid supplies a pinned pool, keeping the standalone optimizer entry point.
+#[cfg(windows)]
+fn optimize_on_pool(
+    problem: SPProblem,
+    mut rng: Xoshiro256PlusPlus,
+    listener: &mut CandidateListener,
+    stop: &mut AttemptDeadline,
+    exploration: &ExplorationConfig,
+    compression: &CompressionConfig,
+    pool: rayon::ThreadPool,
+) {
+    listener.report_phase(OptimizationPhase::Exploration);
+    stop.new_timeout(exploration.time_limit);
+    let mut separator = Separator::new(
+        problem,
+        Xoshiro256PlusPlus::seed_from_u64(rng.next_u64()),
+        exploration.separator_config,
+    );
+    separator.thread_pool = Some(pool);
+    let mut solutions = exploration_phase(&mut separator, listener, stop, exploration);
+    let Some(last) = solutions.pop() else { return };
+
+    listener.report_phase(OptimizationPhase::Compression);
+    stop.new_timeout(compression.time_limit);
+    let mut compressed = Separator::new(
+        separator.prob,
+        Xoshiro256PlusPlus::seed_from_u64(rng.next_u64()),
+        compression.separator_config,
+    );
+    compressed.thread_pool = separator.thread_pool.take();
+    let solution = compression_phase(&mut compressed, &last, listener, stop, compression);
+    listener.report(ReportType::Final, &solution);
 }
 
 fn import_target(input: &ExtSPInstance) -> Option<SPInstance> {
@@ -512,6 +574,14 @@ fn import_target(input: &ExtSPInstance) -> Option<SPInstance> {
         config.narrow_concavity_cutoff_ratio,
     );
     import_instance(&importer, input).ok()
+}
+
+#[cfg(windows)]
+fn import_with_pool(input: &ExtSPInstance, pool: Option<&rayon::ThreadPool>) -> Option<SPInstance> {
+    match pool {
+        Some(pool) => pool.install(|| import_target(input)),
+        None => import_target(input),
+    }
 }
 
 fn construct(
@@ -639,7 +709,7 @@ pub(crate) fn solve_strip_cell(
     deadline: Instant,
     cancelled: Arc<AtomicBool>,
 ) -> Option<CellLayout> {
-    solve_strip_cell_until(instance, k_sets, seed, deadline, cancelled, || false)
+    solve_strip_cell_until(instance, k_sets, seed, deadline, cancelled, || false, None)
 }
 
 pub(crate) fn solve_strip_cell_until(
@@ -649,6 +719,7 @@ pub(crate) fn solve_strip_cell_until(
     deadline: Instant,
     cancelled: Arc<AtomicBool>,
     should_stop: impl Fn() -> bool,
+    resources: Option<RustLaneResources>,
 ) -> Option<CellLayout> {
     let (reports, candidates) = mpsc::channel();
     let _cancel_on_exit = CancelOnDrop(Arc::clone(&cancelled));
@@ -667,7 +738,12 @@ pub(crate) fn solve_strip_cell_until(
     let worker_deadline = deadline.clone();
     thread::Builder::new()
         .name("sparrow-cell".into())
-        .spawn(move || search_strip_cell(input, max_width, seed, &worker_deadline, reports))
+        .spawn(move || {
+            if let Some(resources) = resources {
+                resources.pin();
+            }
+            search_strip_cell(input, max_width, seed, &worker_deadline, reports, resources)
+        })
         .ok()?;
 
     let mut best = None::<CellLayout>;
@@ -700,11 +776,18 @@ fn search_strip_cell(
     seed: u64,
     deadline: &SearchDeadline,
     reports: Sender<SPSolution>,
+    resources: Option<RustLaneResources>,
 ) {
     if deadline.kill() {
         return;
     }
-    let Some(instance) = import_target(&input) else {
+    #[cfg(windows)]
+    let pool = resources.and_then(RustLaneResources::thread_pool);
+    #[cfg(windows)]
+    let imported = import_with_pool(&input, pool.as_ref());
+    #[cfg(not(windows))]
+    let imported = import_target(&input);
+    let Some(instance) = imported else {
         return;
     };
     let mut low = instance.base_strip.width;
@@ -727,7 +810,14 @@ fn search_strip_cell(
     let mut settings = DEFAULT_SPARROW_CONFIG.expl_cfg.separator_config;
     settings.iter_no_imprv_limit = 20;
     settings.strike_limit = 1;
+    if let Some(resources) = resources {
+        settings.n_workers = resources.n_workers;
+    }
     let mut separator = Separator::new(problem, rng, settings);
+    #[cfg(windows)]
+    if let Some(pool) = pool {
+        separator.thread_pool = Some(pool);
+    }
     for _ in 0..12 {
         if deadline.kill() || high - low <= 0.2 {
             break;
@@ -952,8 +1042,14 @@ mod tests {
             // Deadline behavior is tested separately. Allow for contended debug imports.
             let shared = Arc::new(SharedIncumbent::new(8, 4800.0, instance.set_area_mm2()));
             let deadline = AttemptDeadline::new(Instant::now() + Duration::from_secs(6), 1, shared);
-            let (solution, length) = find_target(&instance, 42, &deadline, tier, MAX_WORKERS)
-                .expect("full optimization should find a layout for both rotation tiers");
+            let (solution, length) = find_target(
+                &instance,
+                42,
+                &deadline,
+                tier,
+                RustLaneResources::unpinned(MAX_WORKERS),
+            )
+            .expect("full optimization should find a layout for both rotation tiers");
             let report = verify_internal_roundtrip(&instance, &solution).unwrap();
             assert_eq!(report.metrics.used_length_mm, length);
             assert!(deadline.attempt_stop.load(Ordering::Acquire));
@@ -977,7 +1073,16 @@ mod tests {
         cancelled.attempt_stop.store(true, Ordering::Release);
         let expired = AttemptDeadline::new(Instant::now(), 1, shared);
         for deadline in [cancelled, expired] {
-            assert!(find_target(&instance, 42, &deadline, RotationTier::Discrete4, 1).is_none());
+            assert!(
+                find_target(
+                    &instance,
+                    42,
+                    &deadline,
+                    RotationTier::Discrete4,
+                    RustLaneResources::unpinned(1)
+                )
+                .is_none()
+            );
         }
     }
 
@@ -995,7 +1100,14 @@ mod tests {
             instance.set_area_mm2(),
         ));
         let stop = AttemptDeadline::new(Instant::now() + Duration::from_secs(6), 1, shared);
-        let (solution, _) = find_target(&instance, 42, &stop, RotationTier::Discrete4, 1).unwrap();
+        let (solution, _) = find_target(
+            &instance,
+            42,
+            &stop,
+            RotationTier::Discrete4,
+            RustLaneResources::unpinned(1),
+        )
+        .unwrap();
         let report = verify_internal_roundtrip(&instance, &solution).unwrap();
         assert_eq!(report.metrics.complete_sets, 1);
         for pose in &solution.sets[0].placements {
@@ -1025,7 +1137,7 @@ mod tests {
             &instance,
             42,
             Instant::now() + Duration::from_secs(5),
-            1,
+            RustLaneResources::unpinned(1),
             Arc::clone(&shared),
             reports,
         );

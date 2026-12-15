@@ -29,17 +29,16 @@ const RECOVERY_GAP: f64 = 1.0005;
 pub struct PackingSolver;
 
 #[derive(Clone, Copy)]
-// The discrete schedule is used by the HybridSolver planned for the next step.
-#[allow(dead_code)]
 pub(crate) enum PackingLaneSchedule {
     ContinuousPrimary,
     DiscretePrimary,
+    Standalone,
 }
 
 impl PackingLaneSchedule {
     fn phases(self, budget: Duration) -> (Duration, Rotation) {
         match self {
-            Self::ContinuousPrimary => (
+            Self::ContinuousPrimary | Self::Standalone => (
                 budget.mul_f64(0.15).min(Duration::from_secs(12)),
                 Rotation::R360C,
             ),
@@ -49,12 +48,20 @@ impl PackingLaneSchedule {
             ),
         }
     }
+
+    fn recovery_rotation(self) -> Rotation {
+        match self {
+            Self::Standalone => Rotation::R360D15,
+            _ => Rotation::R360D,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
 enum Rotation {
     R4,
     R360D,
+    R360D15,
     R360C,
 }
 
@@ -64,15 +71,22 @@ struct WorkerConfig {
 }
 
 pub fn is_packingsolver_available() -> bool {
-    worker_config(Instant::now() + Duration::from_secs(2)).is_ok()
+    is_packingsolver_available_before(Instant::now() + Duration::from_secs(2), None)
 }
 
-fn worker_config(deadline: Instant) -> Result<&'static WorkerConfig, SolveError> {
+pub(super) fn is_packingsolver_available_before(deadline: Instant, affinity: Option<u64>) -> bool {
+    worker_config(deadline, affinity).is_ok()
+}
+
+fn worker_config(
+    deadline: Instant,
+    affinity: Option<u64>,
+) -> Result<&'static WorkerConfig, SolveError> {
     static CONFIG: OnceLock<WorkerConfig> = OnceLock::new();
     if let Some(config) = CONFIG.get() {
         return Ok(config);
     }
-    let config = discover_worker(deadline)?;
+    let config = discover_worker(deadline, affinity)?;
     Ok(CONFIG.get_or_init(|| config))
 }
 
@@ -117,7 +131,7 @@ fn python_candidates() -> Vec<PathBuf> {
         .collect()
 }
 
-fn discover_worker(deadline: Instant) -> Result<WorkerConfig, SolveError> {
+fn discover_worker(deadline: Instant, affinity: Option<u64>) -> Result<WorkerConfig, SolveError> {
     let adapter = Path::new(env!("CARGO_MANIFEST_DIR")).join("python/adapter.py");
     if !adapter.is_file() {
         return Err(SolveError::Failed(
@@ -145,7 +159,7 @@ fn discover_worker(deadline: Instant) -> Result<WorkerConfig, SolveError> {
                 "-c".into(),
                 "import packingsolver.irregular; from importlib.metadata import version; assert version('packingsolver') == '0.1.1397'".into(),
             ],
-            None,
+            affinity,
         ) else { continue };
         let ready = loop {
             match child.try_wait() {
@@ -228,7 +242,7 @@ pub(crate) fn run_packingsolver_lane(
     if shared.is_cancelled() || Instant::now() >= search_stop.min(hard_kill) {
         return;
     }
-    match worker_config(search_stop.min(hard_kill)) {
+    match worker_config(search_stop.min(hard_kill), affinity_mask) {
         Ok(config) => Lane {
             instance,
             search_stop: search_stop.min(hard_kill),
@@ -292,7 +306,7 @@ impl Lane<'_> {
             let early = recovery == 0 && phase_end.saturating_duration_since(now) >= MIN_ATTEMPT;
             let attempt_end = if early { phase_end } else { self.search_stop };
             let (rotation_mode, gap_mm) = match recovery {
-                1 => (Rotation::R360D, BASE_GAP),
+                1 => (schedule.recovery_rotation(), BASE_GAP),
                 2 => (Rotation::R4, BASE_GAP),
                 3 => (Rotation::R4, RECOVERY_GAP),
                 _ if early => (Rotation::R4, BASE_GAP),
@@ -597,7 +611,7 @@ impl Solver for PackingSolver {
                 .unwrap_or(options.deadline)
                 .min(Instant::now() + Duration::from_millis(100)),
         );
-        worker_config(probe_stop).inspect_err(|error| eprintln!("{error}"))?;
+        worker_config(probe_stop, None).inspect_err(|error| eprintln!("{error}"))?;
         let shared = Arc::new(SharedIncumbent::new(
             upper_bound_sets(instance),
             instance.length_mm() * instance.width_mm(),
@@ -616,7 +630,7 @@ impl Solver for PackingSolver {
             scope.spawn(move || {
                 run_packingsolver_lane(
                     instance,
-                    PackingLaneSchedule::ContinuousPrimary,
+                    PackingLaneSchedule::Standalone,
                     None,
                     search_stop,
                     hard_kill,

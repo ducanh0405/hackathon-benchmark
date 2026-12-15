@@ -6,6 +6,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::affinity::pin_current_thread;
+
 const MAX_LINE_BYTES: usize = 8192;
 const POLL_EXIT: Duration = Duration::from_millis(2);
 
@@ -39,8 +41,8 @@ impl JobChild {
     pub fn spawn(exe: &Path, args: &[OsString], affinity: Option<u64>) -> io::Result<Self> {
         let (child, pipes) = platform::Child::spawn(exe, args, affinity)?;
         let (tx, rx) = mpsc::sync_channel(64);
-        let stdout = spawn_reader("packing-stdout", pipes.stdout, tx.clone(), true)?;
-        let stderr = spawn_reader("packing-stderr", pipes.stderr, tx, false)?;
+        let stdout = spawn_reader("packing-stdout", pipes.stdout, tx.clone(), true, affinity)?;
+        let stderr = spawn_reader("packing-stderr", pipes.stderr, tx, false, affinity)?;
         Ok(Self {
             child,
             stdin: Some(pipes.stdin),
@@ -127,8 +129,10 @@ fn spawn_reader(
     stream: Box<dyn Read + Send>,
     tx: SyncSender<JobEvent>,
     stdout: bool,
+    affinity: Option<u64>,
 ) -> io::Result<JoinHandle<()>> {
     thread::Builder::new().name(name.into()).spawn(move || {
+        pin_current_thread(affinity);
         let mut stream = BufReader::new(stream);
         let mut bytes = Vec::new();
         loop {

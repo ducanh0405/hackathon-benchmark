@@ -348,6 +348,7 @@ dependencies = [
  "csv",
  "jagua-rs",
  "rand",
+ "rayon",
  "robust",
  "serde",
  "serde_json",

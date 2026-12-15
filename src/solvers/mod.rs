@@ -1,7 +1,9 @@
+mod affinity;
 pub mod blf;
 mod common;
 pub mod greedy;
 pub mod hpfn;
+pub mod hybrid;
 pub mod maxrects;
 pub mod nfp;
 pub mod packingsolver;
@@ -14,6 +16,7 @@ use crate::benchmark::solver::Registry;
 pub use blf::{BlfMultiStartSolver, BlfSolver};
 pub use greedy::GreedySolver;
 pub use hpfn::HpfnSolver;
+pub use hybrid::HybridSolver;
 pub use maxrects::MaxRectsSolver;
 pub use nfp::BlfNfpSolver;
 pub use packingsolver::PackingSolver;
@@ -45,6 +48,9 @@ pub fn register_all(registry: &mut Registry) {
         .expect("unique solver name");
     registry
         .register("hpfn", || Box::new(HpfnSolver))
+        .expect("unique solver name");
+    registry
+        .register("hybrid", || Box::new(HybridSolver))
         .expect("unique solver name");
     registry
         .register_optional(
