@@ -1,0 +1,7 @@
+packages:
+  - "shared"
+  - "backend"
+  - "frontend"
+allowBuilds:
+  esbuild: true
+  "@tailwindcss/oxide": true

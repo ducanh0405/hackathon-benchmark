@@ -35,6 +35,8 @@ pub struct BenchOptions {
     pub safety_overhead_ms: u64,
     pub commit: Option<String>,
     pub run_label: Option<String>,
+    pub save_layouts: bool,
+    pub extra_inputs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -190,7 +192,12 @@ pub fn run_with_options(
             "safety overhead must be less than the time limit".to_owned(),
         ));
     }
-    let paths = input_paths(&config.input)?;
+    let mut paths = input_paths(&config.input)?;
+    for extra in &options.extra_inputs {
+        paths.extend(input_paths(extra)?);
+    }
+    let total_runs = paths.len() * selected.len();
+    let multi_solver = selected.len() > 1;
 
     if let Some(parent) = config
         .output
@@ -215,7 +222,26 @@ pub fn run_with_options(
         let instance = read_instance_with_profile(&path, options.profile);
         let parse_time = started.elapsed();
         let input = path.to_string_lossy();
+        let raw_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_else(|| input.as_ref().into());
+        let file_label = match raw_name.split_once('-') {
+            Some((prefix, rest))
+                if prefix.len() >= 10 && prefix.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                rest
+            }
+            _ => raw_name.as_ref(),
+        };
         for &(name, factory) in &selected {
+            let run_index = summary.runs + 1;
+            let prefix = if multi_solver {
+                format!("[{run_index}/{total_runs}] {file_label} ({name}) ...")
+            } else {
+                format!("[{run_index}/{total_runs}] {file_label} ...")
+            };
+            eprintln!("{prefix}");
             let started = Instant::now();
             let mut row = Row {
                 input: &input,
@@ -262,11 +288,16 @@ pub fn run_with_options(
                 );
             }
             if let Some(incumbent) = incumbent {
+                let ordinal = summary.runs + 1;
                 if row.status == "ok" {
                     row.score(incumbent.metrics);
+                    if options.save_layouts {
+                        save_artifact(&config.output, ".layouts", ordinal, &incumbent.json)
+                            .map_err(|error| BenchError::at(&config.output, "save layout", error))?;
+                    }
                 } else {
                     row.incumbent_complete_sets = Some(incumbent.metrics.complete_sets);
-                    match save_incumbent(&config.output, summary.runs + 1, &incumbent.json) {
+                    match save_artifact(&config.output, ".incumbents", ordinal, &incumbent.json) {
                         Ok(path) => row.incumbent_path = Some(path.to_string_lossy().into_owned()),
                         Err(error) => row.incumbent_save_error = Some(error.to_string()),
                     }
@@ -274,6 +305,32 @@ pub fn run_with_options(
             }
             csv.serialize(&row)
                 .map_err(|error| BenchError::at(&config.output, "write CSV", error))?;
+            csv.flush()
+                .map_err(|error| BenchError::at(&config.output, "flush CSV", error))?;
+            let sets_str = row.complete_sets.unwrap_or(0);
+            let used_str = row
+                .utilization_pct
+                .map_or_else(|| "0.00".to_owned(), |v| format!("{v:.2}"));
+            let waste_val = row
+                .score_waste_area_mm2
+                .or(row.waste_area_mm2)
+                .unwrap_or(0.0);
+            let waste_str = format_commas(waste_val, 2);
+            let elapsed_val = row
+                .solver_elapsed_ms
+                .or(row.solve_ms)
+                .unwrap_or(row.wall_time_ms);
+            let elapsed_str = format_commas(elapsed_val, 2);
+            if row.status == "ok" {
+                eprintln!(
+                    "{prefix} {sets_str} sets | {used_str}% used | {waste_str} mm2 waste | {elapsed_str} ms"
+                );
+            } else {
+                eprintln!(
+                    "{prefix} [{}] {sets_str} sets | {used_str}% used | {waste_str} mm2 waste | {elapsed_str} ms",
+                    row.status.to_uppercase()
+                );
+            }
             summary.runs += 1;
             summary.failed += usize::from(row.status != "ok");
             let solver = summary.solvers.entry(name.to_owned()).or_default();
@@ -582,9 +639,14 @@ fn check_report<'a>(
         .map_err(|error| ("invalid_layout", error.code, error.to_string()))
 }
 
-fn save_incumbent(output: &Path, ordinal: usize, json: &str) -> Result<PathBuf, std::io::Error> {
+fn save_artifact(
+    output: &Path,
+    suffix: &str,
+    ordinal: usize,
+    json: &str,
+) -> Result<PathBuf, std::io::Error> {
     let mut directory = output.as_os_str().to_owned();
-    directory.push(".incumbents");
+    directory.push(suffix);
     let directory = PathBuf::from(directory);
     fs::create_dir_all(&directory)?;
     let path = directory.join(format!("run-{ordinal}.json"));
@@ -594,6 +656,31 @@ fn save_incumbent(output: &Path, ordinal: usize, json: &str) -> Result<PathBuf, 
         .open(&path)?;
     file.write_all(json.as_bytes())?;
     Ok(path)
+}
+
+fn format_commas(value: f64, decimals: usize) -> String {
+    let raw = format!("{value:.decimals$}");
+    let (sign, rest) = if let Some(stripped) = raw.strip_prefix('-') {
+        ("-", stripped)
+    } else {
+        ("", raw.as_str())
+    };
+    let (int_part, frac_part) = match rest.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (rest, None),
+    };
+    let mut with_commas = String::with_capacity(int_part.len() + int_part.len() / 3 + 1);
+    for (idx, ch) in int_part.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            with_commas.push(',');
+        }
+        with_commas.push(ch);
+    }
+    let formatted_int: String = with_commas.chars().rev().collect();
+    match frac_part {
+        Some(frac) => format!("{sign}{formatted_int}.{frac}"),
+        None => format!("{sign}{formatted_int}"),
+    }
 }
 
 fn milliseconds(duration: Duration) -> f64 {

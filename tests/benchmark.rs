@@ -372,6 +372,7 @@ fn contest_times_out_with_penalty_and_preserves_only_verified_incumbent() {
         safety_overhead_ms: 100,
         commit: Some("abcd".to_owned()),
         run_label: Some("repeat-02".to_owned()),
+        ..BenchOptions::default()
     };
     config.time_limit_ms = MAX_WALL_TIME_MS + 1;
     assert!(

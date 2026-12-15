@@ -51,9 +51,9 @@ enum Command {
     ListSolvers,
     /// Run registered solvers and write one CSV row per input and solver.
     Bench {
-        /// Input file or directory of JSON files.
-        #[arg(long)]
-        input: PathBuf,
+        /// Input file or directory of JSON files (repeat --input for multiple selections).
+        #[arg(long = "input", required = true)]
+        inputs: Vec<PathBuf>,
         /// A solver name (repeat for multiple solvers) or all.
         #[arg(long = "solver", required = true)]
         solvers: Vec<String>,
@@ -75,6 +75,9 @@ enum Command {
         /// Path to a new CSV file.
         #[arg(long)]
         output: PathBuf,
+        /// Save verified official JSON layouts for valid runs under `<output>.layouts/`.
+        #[arg(long, default_value_t = false)]
+        save_layouts: bool,
     },
 }
 
@@ -229,7 +232,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             print_json(&registry.names().collect::<Vec<_>>())?;
         }
         Command::Bench {
-            input,
+            inputs,
             solvers,
             seed,
             time_limit_ms,
@@ -238,7 +241,11 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             commit,
             run_label,
             output,
+            save_layouts,
         } => {
+            let mut iter = inputs.into_iter();
+            let input = iter.next().expect("clap required = true guarantees at least one --input");
+            let extra_inputs: Vec<PathBuf> = iter.collect();
             let config = BenchConfig {
                 input,
                 output,
@@ -251,6 +258,8 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
                 safety_overhead_ms,
                 commit,
                 run_label,
+                save_layouts,
+                extra_inputs,
             };
             let summary = bench::run_with_options(&config, &solver::registry(), &options)?;
             eprintln!(

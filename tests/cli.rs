@@ -96,6 +96,84 @@ fn cli_bench_runs_built_in_solvers_and_writes_csv() {
 }
 
 #[test]
+fn cli_bench_save_layouts_writes_official_json() {
+    let temp = tempfile::tempdir().unwrap();
+    let csv = temp.path().join("saved_results.csv");
+    let result = cli(&[
+        "bench",
+        "--input",
+        "examples/contest_input.json",
+        "--solver",
+        "shelf",
+        "--seed",
+        "42",
+        "--time-limit-ms",
+        "10000",
+        "--save-layouts",
+        "--output",
+        csv.to_str().unwrap(),
+    ]);
+    assert!(
+        result.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let layout_path = temp.path().join("saved_results.csv.layouts").join("run-1.json");
+    assert!(layout_path.exists(), "missing layout at {}", layout_path.display());
+    let layout_json: Value = serde_json::from_str(&fs::read_to_string(&layout_path).unwrap()).unwrap();
+    assert!(!layout_json["placements"].as_array().unwrap().is_empty());
+
+    let validation = cli(&[
+        "validate",
+        "--profile",
+        "contest",
+        "--format",
+        "official",
+        "--input",
+        "examples/contest_input.json",
+        "--solution",
+        layout_path.to_str().unwrap(),
+    ]);
+    assert!(validation.status.success());
+}
+
+#[test]
+fn cli_bench_streams_per_solver_progress_logs_on_stderr() {
+    let temp = tempfile::tempdir().unwrap();
+    let csv = temp.path().join("progress.csv");
+    let result = cli(&[
+        "bench",
+        "--input",
+        "examples/contest_input.json",
+        "--input",
+        "examples/contest_input.json",
+        "--solver",
+        "shelf",
+        "--solver",
+        "maxrects_bssf",
+        "--seed",
+        "42",
+        "--time-limit-ms",
+        "5000",
+        "--output",
+        csv.to_str().unwrap(),
+    ]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "stderr: {stderr}");
+    // Registry selects solvers alphabetically per set: Set 1 (maxrects_bssf, shelf) -> Set 2 (maxrects_bssf, shelf).
+    assert!(stderr.contains("[1/4] contest_input.json (maxrects_bssf) ..."), "stderr: {stderr}");
+    assert!(stderr.contains("mm2 waste |"), "stderr: {stderr}");
+    assert!(stderr.contains("% used |"), "stderr: {stderr}");
+    assert!(stderr.contains("[2/4] contest_input.json (shelf) ..."), "stderr: {stderr}");
+    assert!(stderr.contains("[3/4] contest_input.json (maxrects_bssf) ..."), "stderr: {stderr}");
+    assert!(stderr.contains("[4/4] contest_input.json (shelf) ..."), "stderr: {stderr}");
+
+    let stdout_json: Value =
+        serde_json::from_slice(&result.stdout).expect("stdout must remain clean summary JSON");
+    assert_eq!(stdout_json["runs"], 4);
+}
+
+#[test]
 fn contest_cli_exports_and_scores_the_actual_written_json() {
     let temp = tempfile::tempdir().unwrap();
     let output = temp.path().join("submission.json");
