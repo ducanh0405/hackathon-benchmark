@@ -4,6 +4,8 @@ pub mod greedy;
 pub mod hpfn;
 pub mod maxrects;
 pub mod nfp;
+pub mod packingsolver;
+mod process;
 pub mod shelf;
 pub mod sparrow;
 
@@ -14,6 +16,7 @@ pub use greedy::GreedySolver;
 pub use hpfn::HpfnSolver;
 pub use maxrects::MaxRectsSolver;
 pub use nfp::BlfNfpSolver;
+pub use packingsolver::PackingSolver;
 pub use shelf::ShelfSolver;
 pub use sparrow::SparrowSolver;
 
@@ -42,5 +45,12 @@ pub fn register_all(registry: &mut Registry) {
         .expect("unique solver name");
     registry
         .register("hpfn", || Box::new(HpfnSolver))
+        .expect("unique solver name");
+    registry
+        .register_optional(
+            "packingsolver",
+            || Box::new(PackingSolver),
+            packingsolver::is_packingsolver_available,
+        )
         .expect("unique solver name");
 }

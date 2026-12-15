@@ -3,3 +3,7 @@
 /results/
 *.exe
 *.pdb
+
+.venv/
+__pycache__/
+*.pyc

@@ -27,12 +27,18 @@ fn all_registered_solvers_produce_valid_roundtrip_solutions_on_mixed_contest_inp
             "greedy",
             "hpfn",
             "maxrects_bssf",
+            "packingsolver",
             "shelf",
             "sparrow"
         ]
     );
 
     for name in names {
+        if name == "packingsolver"
+            && !gltech_rust_check::solvers::packingsolver::is_packingsolver_available()
+        {
+            continue;
+        }
         let mut solver = match name.as_str() {
             "shelf" => Box::new(gltech_rust_check::solvers::ShelfSolver)
                 as Box<dyn gltech_rust_check::solver::Solver>,
@@ -43,6 +49,7 @@ fn all_registered_solvers_produce_valid_roundtrip_solutions_on_mixed_contest_inp
             "blf_multistart" => Box::new(gltech_rust_check::solvers::BlfMultiStartSolver),
             "blf_nfp" => Box::new(gltech_rust_check::solvers::BlfNfpSolver),
             "sparrow" => Box::new(gltech_rust_check::solvers::SparrowSolver),
+            "packingsolver" => Box::new(gltech_rust_check::solvers::PackingSolver),
             other => panic!("unexpected solver {other}"),
         };
         let options = SolveOptions {

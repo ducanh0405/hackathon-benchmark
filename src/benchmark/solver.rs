@@ -246,20 +246,40 @@ pub trait Solver {
 
 pub type SolverFactory = fn() -> Box<dyn Solver>;
 
+struct RegisteredSolver {
+    factory: SolverFactory,
+    available_for_all: fn() -> bool,
+}
+
 #[derive(Default)]
 pub struct Registry {
-    factories: BTreeMap<String, SolverFactory>,
+    factories: BTreeMap<String, RegisteredSolver>,
 }
 
 impl Registry {
     pub fn register(&mut self, name: &str, factory: SolverFactory) -> Result<(), String> {
+        self.register_optional(name, factory, || true)
+    }
+
+    pub(crate) fn register_optional(
+        &mut self,
+        name: &str,
+        factory: SolverFactory,
+        available_for_all: fn() -> bool,
+    ) -> Result<(), String> {
         if name.trim().is_empty() || name == "all" {
             return Err(format!("invalid solver name {name:?}"));
         }
         if self.factories.contains_key(name) {
             return Err(format!("solver {name:?} is already registered"));
         }
-        self.factories.insert(name.to_owned(), factory);
+        self.factories.insert(
+            name.to_owned(),
+            RegisteredSolver {
+                factory,
+                available_for_all,
+            },
+        );
         Ok(())
     }
 
@@ -275,14 +295,16 @@ impl Registry {
             if names.len() != 1 {
                 return Err("use --solver all on its own".to_owned());
             }
-            if self.factories.is_empty() {
-                return Err("no solvers are registered".to_owned());
-            }
-            return Ok(self
+            let available: Vec<_> = self
                 .factories
                 .iter()
-                .map(|(name, &factory)| (name.as_str(), factory))
-                .collect());
+                .filter(|(_, solver)| (solver.available_for_all)())
+                .map(|(name, solver)| (name.as_str(), solver.factory))
+                .collect();
+            if available.is_empty() {
+                return Err("no solvers are registered".to_owned());
+            }
+            return Ok(available);
         }
 
         names
@@ -292,7 +314,7 @@ impl Registry {
             .map(|name| {
                 self.factories
                     .get_key_value(name)
-                    .map(|(name, &factory)| (name.as_str(), factory))
+                    .map(|(name, solver)| (name.as_str(), solver.factory))
                     .ok_or_else(|| format!("unknown solver {name:?}"))
             })
             .collect()
@@ -303,4 +325,32 @@ pub fn registry() -> Registry {
     let mut reg = Registry::default();
     crate::solvers::register_all(&mut reg);
     reg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_skips_unavailable_optional_solvers_but_explicit_selection_keeps_them() {
+        let mut registry = Registry::default();
+        let factory: SolverFactory = || Box::new(crate::solvers::ShelfSolver);
+        registry.register("always", factory).unwrap();
+        registry
+            .register_optional("ready", factory, || true)
+            .unwrap();
+        registry
+            .register_optional("missing", factory, || false)
+            .unwrap();
+        let selected = |selection: &str| {
+            registry
+                .select(&[selection.into()])
+                .unwrap()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(selected("all"), ["always", "ready"]);
+        assert_eq!(selected("missing"), ["missing"]);
+    }
 }

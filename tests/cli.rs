@@ -48,6 +48,7 @@ fn normalize_validate_evaluate_and_list_solvers() {
             "greedy",
             "hpfn",
             "maxrects_bssf",
+            "packingsolver",
             "shelf",
             "sparrow"
         ])
