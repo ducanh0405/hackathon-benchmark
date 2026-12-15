@@ -1,13 +1,14 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
 use super::common::{
     DEADLINE_GUARD, SOLVER_GAP_MM, build_placed_shape, past_deadline, upper_bound_sets,
 };
 use super::maxrects::MaxRectsSolver;
-use super::sparrow::{CellLayout, solve_strip_cell};
-use crate::benchmark::solver::{SolveError, SolveOptions, Solver};
+use super::sparrow::{CellLayout, solve_strip_cell, solve_strip_cell_until};
+use crate::benchmark::solver::{SharedIncumbent, SolveError, SolveOptions, Solver};
 use crate::contest::io::verify_internal_roundtrip;
 use crate::layout::model::{Instance, Solution};
 use crate::validation::geometry::{Bounds, PlacedShape, within_sheet};
@@ -36,125 +37,181 @@ impl Solver for HpfnSolver {
         options: SolveOptions,
         publish: &mut dyn FnMut(&Solution),
     ) -> Result<Solution, SolveError> {
-        let started = Instant::now();
-        let upper = upper_bound_sets(instance);
-        if upper == 0 || past_deadline(options.deadline) {
-            return Ok(Solution::default());
-        }
+        Ok(solve_hpfn(instance, options, None, &mut |solution, _| {
+            publish(solution)
+        }))
+    }
+}
 
-        let search_end = options.deadline - DEADLINE_GUARD;
-        let warm_end = (started + WARM_START_BUDGET).min(search_end);
-        let mut best = MaxRectsSolver::warm_start(instance, warm_end);
-        let mut best_length = f64::INFINITY;
-        if !best.sets.is_empty() {
-            if let Ok(report) = verify_internal_roundtrip(instance, &best) {
-                best_length = report.metrics.used_length_mm;
-                if Instant::now() < search_end {
-                    publish(&best);
-                }
-            } else {
-                best = Solution::default();
-            }
+// The hybrid coordinator will call this entry point in the next integration step.
+#[allow(
+    dead_code,
+    reason = "lane entry point for the upcoming hybrid coordinator"
+)]
+pub(crate) fn run_hpfn_with_shared(
+    instance: &Instance,
+    options: SolveOptions,
+    shared: Arc<SharedIncumbent>,
+    reports: SyncSender<Solution>,
+) {
+    solve_hpfn(instance, options, Some(&shared), &mut |solution, length| {
+        if shared.try_accept_verified(solution.clone(), length) {
+            // A full notification queue cannot displace the shared incumbent.
+            let _ = reports.try_send(solution.clone());
         }
+    });
+}
 
-        let budget = options.deadline.saturating_duration_since(started);
-        let reserve = budget
-            .mul_f64(0.15)
-            .clamp(Duration::from_millis(250), Duration::from_secs(2))
-            .min(budget);
-        let cells_end = options.deadline - reserve;
-        let mut pool = Vec::new();
-        let max_k = upper.min(MAX_CELL_SETS);
-        for k in 1..=max_k {
-            let now = Instant::now();
-            if now >= cells_end {
-                break;
+fn solve_hpfn(
+    instance: &Instance,
+    options: SolveOptions,
+    shared: Option<&SharedIncumbent>,
+    publish: &mut dyn FnMut(&Solution, f64),
+) -> Solution {
+    let stopped = || shared.is_some_and(SharedIncumbent::is_cancelled);
+    let started = Instant::now();
+    let upper = upper_bound_sets(instance);
+    if upper == 0 || past_deadline(options.deadline) || stopped() {
+        return Solution::default();
+    }
+
+    let search_end = options.deadline - DEADLINE_GUARD;
+    let warm_end = (started + WARM_START_BUDGET).min(search_end);
+    let mut best = MaxRectsSolver::warm_start(instance, warm_end);
+    let mut best_length = f64::INFINITY;
+    if !best.sets.is_empty() {
+        if let Ok(report) = verify_internal_roundtrip(instance, &best) {
+            best_length = report.metrics.used_length_mm;
+            if Instant::now() < search_end {
+                publish(&best, best_length);
             }
-            let remaining = cells_end - now;
-            let cell_end = now + remaining / (max_k - k + 1) as u32;
-            let seed = options.seed.wrapping_add((k - 1) as u64);
-            if let Some(cell) = solve_strip_cell(
+        } else {
+            best = Solution::default();
+        }
+    }
+
+    let budget = options.deadline.saturating_duration_since(started);
+    let reserve = budget
+        .mul_f64(0.15)
+        .clamp(Duration::from_millis(250), Duration::from_secs(2))
+        .min(budget);
+    let cells_end = options.deadline - reserve;
+    let mut pool = Vec::new();
+    let max_k = upper.min(MAX_CELL_SETS);
+    for k in 1..=max_k {
+        let now = Instant::now();
+        if now >= cells_end || stopped() {
+            break;
+        }
+        let remaining = cells_end - now;
+        let cell_end = now + remaining / (max_k - k + 1) as u32;
+        let seed = options.seed.wrapping_add((k - 1) as u64);
+        let cell = if let Some(shared) = shared {
+            solve_strip_cell_until(
+                instance,
+                k,
+                seed,
+                cell_end,
+                shared.new_attempt_stop(),
+                stopped,
+            )
+        } else {
+            solve_strip_cell(
                 instance,
                 k,
                 seed,
                 cell_end,
                 Arc::new(AtomicBool::new(false)),
-            ) && let Some(cell) = OrientedCell::new(instance, cell, search_end)
-            {
-                pool.push(cell);
-            }
-        }
-
-        // Keep a verified periodic layout available before spending time on pitch searches.
-        if let Some(fallback) = aabb_fallback(
-            &pool,
-            instance.length_mm(),
-            upper,
-            best.sets.len(),
-            search_end,
-        ) && let Some(used_length) =
-            improvement_length(instance, &fallback, &best, best_length, search_end)
+            )
+        };
+        if let Some(cell) = cell
+            && let Some(cell) = OrientedCell::new(instance, cell, search_end)
         {
-            best = fallback;
-            best_length = used_length;
-            if Instant::now() < search_end {
-                publish(&best);
-            }
+            pool.push(cell);
         }
-
-        let original_count = pool.len();
-        for i in 0..original_count {
-            if let Some(rotated) = pool[i].rotate_half_turn(instance, search_end) {
-                pool.push(rotated);
-            }
-        }
-        if pool.is_empty() || Instant::now() >= search_end {
-            return Ok(best);
-        }
-
-        let mut scratch = polygon_scratch(&pool);
-        let now = Instant::now();
-        // Reserve part of the post-cell budget for the DP and verification.
-        let pitch_end = now + search_end.saturating_duration_since(now).mul_f64(0.6);
-        let pitch = pitch_matrix(&pool, pitch_end, &mut scratch);
-        let length = instance.length_mm();
-        let rows = mixed_tiling_dp(&pool, &pitch, length, upper, search_end);
-        'counts: for count in (best.sets.len().max(1)..rows.len()).rev() {
-            if Instant::now() >= search_end {
-                break;
-            }
-            let mut endings: Vec<_> = pool
-                .iter()
-                .enumerate()
-                .filter_map(|(i, cell)| {
-                    let end = rows[count][i]?.start_x + cell.length();
-                    (count > best.sets.len() || end < best_length - LENGTH_TOLERANCE_MM)
-                        .then_some((i, end))
-                })
-                .collect();
-            endings.sort_by(|a, b| a.1.total_cmp(&b.1));
-            for (last, _) in endings {
-                if Instant::now() >= search_end {
-                    break 'counts;
-                }
-                let sequence = trace_tiling(&pool, &rows, count, last);
-                let Some(solution) =
-                    materialize(&pool, &pitch, &sequence, length, search_end, &mut scratch)
-                else {
-                    continue;
-                };
-                if improvement_length(instance, &solution, &best, best_length, search_end).is_some()
-                {
-                    best = solution;
-                    if Instant::now() < search_end {
-                        publish(&best);
-                    }
-                    break 'counts;
-                }
-            }
-        }
-        Ok(best)
     }
+
+    if stopped() {
+        return best;
+    }
+
+    // Keep a verified periodic layout available before spending time on pitch searches.
+    if let Some(fallback) = aabb_fallback(
+        &pool,
+        instance.length_mm(),
+        upper,
+        best.sets.len(),
+        search_end,
+    ) && let Some(used_length) =
+        improvement_length(instance, &fallback, &best, best_length, search_end)
+    {
+        best = fallback;
+        best_length = used_length;
+        if Instant::now() < search_end {
+            publish(&best, best_length);
+        }
+    }
+
+    let original_count = pool.len();
+    for i in 0..original_count {
+        if stopped() {
+            return best;
+        }
+        if let Some(rotated) = pool[i].rotate_half_turn(instance, search_end) {
+            pool.push(rotated);
+        }
+    }
+    if pool.is_empty() || Instant::now() >= search_end || stopped() {
+        return best;
+    }
+
+    let mut scratch = polygon_scratch(&pool);
+    let now = Instant::now();
+    // Reserve part of the post-cell budget for the DP and verification.
+    let pitch_end = now + search_end.saturating_duration_since(now).mul_f64(0.6);
+    let pitch = pitch_matrix_until(&pool, pitch_end, &mut scratch, stopped);
+    if stopped() {
+        return best;
+    }
+    let length = instance.length_mm();
+    let rows = mixed_tiling_dp(&pool, &pitch, length, upper, search_end);
+    'counts: for count in (best.sets.len().max(1)..rows.len()).rev() {
+        if Instant::now() >= search_end || stopped() {
+            break;
+        }
+        let mut endings: Vec<_> = pool
+            .iter()
+            .enumerate()
+            .filter_map(|(i, cell)| {
+                let end = rows[count][i]?.start_x + cell.length();
+                (count > best.sets.len() || end < best_length - LENGTH_TOLERANCE_MM)
+                    .then_some((i, end))
+            })
+            .collect();
+        endings.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for (last, _) in endings {
+            if Instant::now() >= search_end || stopped() {
+                break 'counts;
+            }
+            let sequence = trace_tiling(&pool, &rows, count, last);
+            let Some(solution) =
+                materialize(&pool, &pitch, &sequence, length, search_end, &mut scratch)
+            else {
+                continue;
+            };
+            if let Some(used_length) =
+                improvement_length(instance, &solution, &best, best_length, search_end)
+            {
+                best_length = used_length;
+                best = solution;
+                if Instant::now() < search_end {
+                    publish(&best, best_length);
+                }
+                break 'counts;
+            }
+        }
+    }
+    best
 }
 
 struct OrientedCell {
@@ -419,15 +476,20 @@ fn min_pitch(
 
 type PitchMatrix = [[f64; MAX_ORIENTED_CELLS]; MAX_ORIENTED_CELLS];
 
-fn pitch_matrix(
+fn pitch_matrix_until(
     pool: &[OrientedCell],
     deadline: Instant,
     scratch: &mut PlacedShape,
+    should_stop: impl Fn() -> bool,
 ) -> PitchMatrix {
     let mut pitch = [[0.0; MAX_ORIENTED_CELLS]; MAX_ORIENTED_CELLS];
     for (a, row) in pool.iter().zip(&mut pitch) {
         for (b, entry) in pool.iter().zip(row) {
-            *entry = min_pitch(a, b, deadline, scratch);
+            *entry = if should_stop() {
+                a.length() + PITCH_GAP_MM
+            } else {
+                min_pitch(a, b, deadline, scratch)
+            };
         }
     }
     pitch
@@ -625,7 +687,7 @@ mod tests {
 
         let pool = [original, rotated];
         let mut scratch = polygon_scratch(&pool);
-        let pitch = pitch_matrix(&pool, deadline, &mut scratch);
+        let pitch = pitch_matrix_until(&pool, deadline, &mut scratch, || false);
         assert!(pitch[0][1] < 2.0);
         assert!(
             aabb_fallback(&pool, 100.0, 2, 0, deadline)
@@ -656,7 +718,7 @@ mod tests {
             cell(&instance, &[[0.0, 0.0], [5.0, 12.0]], 15.0, deadline),
         ];
         let mut scratch = polygon_scratch(&pool);
-        let pitch = pitch_matrix(&pool, deadline, &mut scratch);
+        let pitch = pitch_matrix_until(&pool, deadline, &mut scratch, || false);
         assert!(pitch[0][0] * 2.0 + pool[0].length() > 23.0);
         assert!(pitch[1][1] + pool[1].length() > 23.0);
         let rows = mixed_tiling_dp(&pool, &pitch, 23.0, upper_bound_sets(&instance), deadline);
@@ -687,7 +749,7 @@ mod tests {
             cell(&instance, &[[0.0, 12.0]], 20.0, deadline),
         ];
         let mut scratch = polygon_scratch(&pool);
-        let pitch = pitch_matrix(&pool, deadline, &mut scratch);
+        let pitch = pitch_matrix_until(&pool, deadline, &mut scratch, || false);
         assert_eq!(pitch[0][1], 0.0);
         assert_eq!(pitch[1][0], 0.0);
         assert!(materialize(&pool, &pitch, &[0, 1, 0], 40.0, deadline, &mut scratch).is_none());
@@ -732,5 +794,30 @@ mod tests {
             assert_eq!(solution.sets.len(), expected_sets);
             verify_internal_roundtrip(&instance, &solution).unwrap();
         }
+    }
+
+    #[test]
+    fn shared_hpfn_lane_publishes_a_verified_warm_start() {
+        let instance = parse(
+            r#"{"L":100,"W":40,"pieces":[
+                {"id":"P","quantity":1,"vertices":[[0,0],[65,0],[65,39],[0,39]]}
+            ]}"#,
+            Profile::Generic,
+        );
+        let shared = Arc::new(SharedIncumbent::new(1, 4000.0, instance.set_area_mm2()));
+        let (reports, candidates) = std::sync::mpsc::sync_channel(1);
+        run_hpfn_with_shared(
+            &instance,
+            SolveOptions {
+                seed: 42,
+                deadline: Instant::now() + Duration::from_secs(2),
+            },
+            Arc::clone(&shared),
+            reports,
+        );
+        let report = verify_internal_roundtrip(&instance, &candidates.try_recv().unwrap()).unwrap();
+        assert_eq!(report.metrics.complete_sets, 1);
+        assert_eq!(shared.snapshot().unwrap().1, report.metrics.used_length_mm);
+        assert!(shared.is_cancelled());
     }
 }

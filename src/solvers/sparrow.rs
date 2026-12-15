@@ -1,7 +1,8 @@
 use std::f64::consts::{PI, TAU};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,9 +15,11 @@ use rand::{SeedableRng, rngs::Xoshiro256PlusPlus};
 use sparrow::config::DEFAULT_SPARROW_CONFIG;
 use sparrow::consts::LBF_SAMPLE_CONFIG;
 use sparrow::eval::{lbf_evaluator::LBFEvaluator, sample_eval::SampleEval};
-use sparrow::optimizer::separator::Separator;
+use sparrow::optimizer::{optimize, separator::Separator};
 use sparrow::sample::search::search_placement;
-use sparrow::util::listener::{DummySolListener, ReportType, SolutionListener};
+use sparrow::util::listener::{
+    DummySolListener, OptimizationPhase, ReportType, SeparationProgress, SolutionListener,
+};
 use sparrow::util::terminator::Terminator;
 
 use super::blf::BlfSolver;
@@ -24,25 +27,21 @@ use super::common::{
     DEADLINE_GUARD, build_placed_shape, make_placement, past_deadline, upper_bound_sets,
 };
 use super::maxrects::MaxRectsSolver;
-use crate::benchmark::solver::{SolveError, SolveOptions, Solver};
+use crate::benchmark::solver::{SharedIncumbent, SolveError, SolveOptions, Solver};
 use crate::contest::io::verify_internal_roundtrip;
 use crate::layout::model::{Instance, PlacedSet, Shape, Solution};
 use crate::validation::geometry::RigidTransform;
 
-const MIN_ITEM_SEPARATION: f32 = 1.0001;
-const RETRY_ITEM_SEPARATION: f32 = 1.002;
+const FULL_SHEET_GAP_MM: f32 = 1.0005;
+const CELL_GAP_MM: f32 = 1.002;
 const CIRCLE_SIDES: usize = 64;
 const MAXRECTS_BUDGET: Duration = Duration::from_millis(200);
 const BLF_BUDGET: Duration = Duration::from_millis(1500);
 const BLF_MIN_REMAINING: Duration = Duration::from_secs(4);
-const JUMP_MIN_REMAINING: Duration = Duration::from_secs(6);
-const JUMP_BUDGET: Duration = Duration::from_millis(1200);
-const DISCRETE_BUDGET: Duration = Duration::from_secs(2);
-const SEED_RETRY_MIN_REMAINING: Duration = Duration::from_millis(1500);
-// Sparrow's overlap loss scales with area. Retry only near-feasible layouts.
-const SMALL_LOSS_AREA_RATIO: f64 = 1e-4;
+const MAX_WORKERS: usize = 3;
+const REPORT_POLL: Duration = Duration::from_millis(20);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum RotationTier {
     Discrete4,
     Continuous,
@@ -64,15 +63,6 @@ impl RotationTier {
             Self::Continuous => 20 + (remaining.as_millis() / 50).min(100) as usize,
         }
     }
-}
-
-enum TargetOutcome {
-    Found(Solution),
-    Missed {
-        best_loss: f32,
-        validator_rejected: bool,
-    },
-    TimedOut,
 }
 
 #[derive(Default)]
@@ -99,145 +89,125 @@ impl Solver for SparrowSolver {
         }
 
         let search_end = options.deadline - DEADLINE_GUARD;
+        let shared = Arc::new(SharedIncumbent::new(
+            upper,
+            instance.length_mm() * instance.width_mm(),
+            instance.set_area_mm2(),
+        ));
         let maxrects_end = (Instant::now() + MAXRECTS_BUDGET).min(search_end);
-        let mut best = MaxRectsSolver::warm_start(instance, maxrects_end);
-        let mut best_used_length = f64::INFINITY;
-        if !best.sets.is_empty() {
-            if let Ok(report) = verify_internal_roundtrip(instance, &best) {
-                best_used_length = report.metrics.used_length_mm;
-                if Instant::now() < search_end {
-                    publish(&best);
-                }
-            } else {
-                best = Solution::default();
-            }
+        let warm = MaxRectsSolver::warm_start(instance, maxrects_end);
+        if !warm.sets.is_empty()
+            && let Some((solution, _)) = shared.try_update(instance, warm)
+            && Instant::now() < search_end
+        {
+            publish(&solution);
         }
 
         let now = Instant::now();
         let remaining = search_end.saturating_duration_since(now);
-        if remaining > BLF_MIN_REMAINING {
-            let blf_options = SolveOptions {
-                deadline: now + BLF_BUDGET.min(remaining / 5),
-                ..options
-            };
-            let candidate = BlfSolver.solve(instance, blf_options)?;
+        if !shared.is_cancelled() && remaining > BLF_MIN_REMAINING {
+            let candidate = BlfSolver.solve(
+                instance,
+                SolveOptions {
+                    deadline: now + BLF_BUDGET.min(remaining / 5),
+                    ..options
+                },
+            )?;
             if !candidate.sets.is_empty()
-                && candidate.sets.len() >= best.sets.len()
+                && candidate.sets.len() >= shared.best_sets()
                 && Instant::now() < search_end
-                && let Ok(report) = verify_internal_roundtrip(instance, &candidate)
-                && (candidate.sets.len() > best.sets.len()
-                    || report.metrics.used_length_mm < best_used_length - 1e-6)
+                && let Some((solution, _)) = shared.try_update(instance, candidate)
+                && Instant::now() < search_end
             {
-                best = candidate;
-                if Instant::now() < search_end {
-                    publish(&best);
-                }
+                publish(&solution);
             }
         }
 
-        let mut missed_jump = None;
-        while best.sets.len() < upper && Instant::now() < search_end {
-            let Some(improved) = improve_target(
-                instance,
-                best.sets.len(),
-                upper,
-                options.seed,
-                search_end,
-                &mut missed_jump,
-            ) else {
-                break;
-            };
-            best = improved;
-            if Instant::now() < search_end {
-                publish(&best);
-            }
+        if !shared.is_cancelled() && Instant::now() < search_end {
+            thread::scope(|scope| {
+                let (reports, candidates) = mpsc::sync_channel(1);
+                let lane_shared = Arc::clone(&shared);
+                let Ok(_lane) = thread::Builder::new()
+                    .name("sparrow-lane".into())
+                    .spawn_scoped(scope, move || {
+                        run_sparrow_lane(
+                            instance,
+                            options.seed,
+                            search_end,
+                            MAX_WORKERS,
+                            lane_shared,
+                            reports,
+                        )
+                    })
+                else {
+                    return;
+                };
+                while let Ok(solution) =
+                    candidates.recv_timeout(search_end.saturating_duration_since(Instant::now()))
+                {
+                    if Instant::now() >= search_end {
+                        break;
+                    }
+                    publish(&solution);
+                }
+            });
         }
-        Ok(best)
+        Ok(shared
+            .snapshot()
+            .map_or_else(Solution::default, |(best, _)| best))
     }
 }
 
-fn improve_target(
+/// Improve the shared solution within an absolute deadline that already reserves
+/// the caller's final verification margin.
+pub(crate) fn run_sparrow_lane(
     instance: &Instance,
-    best_sets: usize,
-    upper: usize,
     seed: u64,
-    search_end: Instant,
-    missed_jump: &mut Option<usize>,
-) -> Option<Solution> {
-    let target = best_sets + 1;
-    // A failed jump was this target's discrete attempt. Keep the other two
-    // attempts available for continuous rotation and its possible retry.
-    let tried_discrete = *missed_jump == Some(target);
-    let now = Instant::now();
-    let remaining = search_end.saturating_duration_since(now);
-    let seed = seed.wrapping_add(best_sets as u64);
-    if upper - best_sets >= 4 && remaining >= JUMP_MIN_REMAINING {
-        let jump_target = best_sets + 2;
-        if let TargetOutcome::Found(solution) = find_target(
+    deadline: Instant,
+    n_workers: usize,
+    shared: Arc<SharedIncumbent>,
+    reports: SyncSender<Solution>,
+) {
+    let upper = upper_bound_sets(instance);
+    let n_workers = n_workers.clamp(1, MAX_WORKERS);
+    let mut tier = RotationTier::Discrete4;
+    loop {
+        let now = Instant::now();
+        let best = shared.best_sets();
+        if best >= upper || shared.is_cancelled() || now >= deadline {
+            break;
+        }
+        let target = best + 1;
+        let may_fallback = target == 1 && tier == RotationTier::Discrete4;
+        let end = if may_fallback {
+            now + (deadline - now) / 2
+        } else {
+            deadline
+        };
+        let stop = AttemptDeadline::new(end, target, Arc::clone(&shared));
+        if let Some((solution, length)) = find_target(
             instance,
-            jump_target,
-            seed.wrapping_add(1),
-            SearchDeadline::new((now + JUMP_BUDGET).min(search_end)),
-            MIN_ITEM_SEPARATION,
-            RotationTier::Discrete4,
+            seed.wrapping_add(best as u64),
+            &stop,
+            tier,
+            n_workers,
         ) {
-            return Some(solution);
-        }
-        *missed_jump = Some(jump_target);
-    }
-
-    let now = Instant::now();
-    let remaining = search_end.saturating_duration_since(now);
-    let discrete_end = now + DISCRETE_BUDGET.min(remaining / 3);
-    if !tried_discrete
-        && let TargetOutcome::Found(solution) = find_target(
-            instance,
-            target,
-            seed,
-            SearchDeadline::new(discrete_end.min(search_end)),
-            MIN_ITEM_SEPARATION,
-            RotationTier::Discrete4,
-        )
-    {
-        return Some(solution);
-    }
-
-    match find_target(
-        instance,
-        target,
-        seed,
-        SearchDeadline::new(search_end),
-        MIN_ITEM_SEPARATION,
-        RotationTier::Continuous,
-    ) {
-        TargetOutcome::Found(solution) => Some(solution),
-        TargetOutcome::Missed {
-            best_loss,
-            validator_rejected,
-        } => {
-            let remaining = search_end.saturating_duration_since(Instant::now());
-            let loss_limit = instance.set_area_mm2() * target as f64 * SMALL_LOSS_AREA_RATIO;
-            let (retry_seed, separation_mm) = if validator_rejected && !remaining.is_zero() {
-                (seed, RETRY_ITEM_SEPARATION)
-            } else if remaining > SEED_RETRY_MIN_REMAINING && f64::from(best_loss) <= loss_limit {
-                (seed.wrapping_add(1), MIN_ITEM_SEPARATION)
-            } else {
-                return None;
-            };
-            // At most one retry after the discrete and continuous attempts.
-            match find_target(
-                instance,
-                target,
-                retry_seed,
-                SearchDeadline::new(search_end),
-                separation_mm,
-                RotationTier::Continuous,
-            ) {
-                TargetOutcome::Found(solution) => Some(solution),
-                _ => None,
+            if shared.try_accept_verified(solution.clone(), length) {
+                // The shared incumbent is authoritative even if a notification is coalesced.
+                if matches!(
+                    reports.try_send(solution),
+                    Err(mpsc::TrySendError::Disconnected(_))
+                ) {
+                    break;
+                }
             }
+        } else if shared.best_sets() >= target {
+            continue;
+        } else if may_fallback {
+            tier = RotationTier::Continuous;
+        } else {
+            break;
         }
-        TargetOutcome::TimedOut => None,
     }
 }
 
@@ -304,75 +274,103 @@ fn target_instance(
 
 fn find_target(
     instance: &Instance,
-    target: usize,
     seed: u64,
-    deadline: SearchDeadline,
-    separation_mm: f32,
+    stop: &AttemptDeadline,
     tier: RotationTier,
-) -> TargetOutcome {
-    let (reports, candidates) = mpsc::channel();
-    let (verdicts, feedback) = mpsc::channel();
-    let _cancel_on_exit = CancelOnDrop(Arc::clone(&deadline.cancelled));
-    if deadline.kill() {
-        return TargetOutcome::TimedOut;
+    n_workers: usize,
+) -> Option<(Solution, f64)> {
+    let (reports, candidates) = mpsc::sync_channel(1);
+    let (rejections, feedback) = mpsc::channel();
+    let _cancel_on_exit = CancelOnDrop(Arc::clone(&stop.attempt_stop));
+    if stop.stop_requested() {
+        return None;
     }
-    let unresolved = TargetOutcome::Missed {
-        best_loss: f32::INFINITY,
-        validator_rejected: false,
-    };
-    let Some(input) = target_instance(instance, target, separation_mm, tier) else {
-        return unresolved;
-    };
-    let max_width = strip_extent(instance.length_mm(), separation_mm);
-    let end = deadline.end;
-
-    // Sparrow checks its terminator between batches of collision work. Bound the
-    // caller's wait independently so a batch in progress cannot delay its return.
-    let worker = thread::Builder::new()
-        .name("sparrow-search".into())
+    let target = stop.target_sets;
+    let input = target_instance(instance, target, FULL_SHEET_GAP_MM, tier)?;
+    let max_width = strip_extent(instance.length_mm(), FULL_SHEET_GAP_MM);
+    let worker_stop = stop.clone();
+    thread::Builder::new()
+        .name("sparrow-optimize".into())
         .spawn(move || {
-            let mut listener = CandidateListener {
+            let listener = CandidateListener {
                 reports,
                 feedback,
-                deadline,
+                stop: worker_stop,
+                max_report_width: f64::from(max_width) + f64::from(max_width) * 2e-5,
             };
-            let best_loss = search_target(input, max_width, seed, tier, &mut listener);
-            let _ = listener.reports.send(SearchReport::Finished(best_loss));
-        });
-    if worker.is_err() {
-        return unresolved;
+            search_target(input, max_width, seed, tier, n_workers, listener);
+        })
+        .ok()?;
+
+    while !stop.stop_requested() {
+        let wait = stop
+            .end
+            .saturating_duration_since(Instant::now())
+            .min(REPORT_POLL);
+        match candidates.recv_timeout(wait) {
+            Ok(candidate) => {
+                if stop.stop_requested() {
+                    break;
+                }
+                if let Some(solution) =
+                    reconstruct(instance, &candidate, target, stop.end, FULL_SHEET_GAP_MM)
+                    && let Ok(report) = verify_internal_roundtrip(instance, &solution)
+                {
+                    stop.attempt_stop.store(true, Ordering::Release);
+                    return (Instant::now() < stop.end)
+                        .then_some((solution, report.metrics.used_length_mm));
+                }
+                let _ = rejections.send(());
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    None
+}
+
+#[derive(Clone)]
+struct AttemptDeadline {
+    end: Instant,
+    phase_end: Instant,
+    target_sets: usize,
+    attempt_stop: Arc<AtomicBool>,
+    shared: Arc<SharedIncumbent>,
+}
+
+impl AttemptDeadline {
+    fn new(end: Instant, target_sets: usize, shared: Arc<SharedIncumbent>) -> Self {
+        Self {
+            end,
+            phase_end: end,
+            target_sets,
+            attempt_stop: shared.new_attempt_stop(),
+            shared,
+        }
     }
 
-    let mut validator_rejected = false;
-    loop {
-        let report = candidates.recv_timeout(end.saturating_duration_since(Instant::now()));
-        if Instant::now() >= end {
-            return TargetOutcome::TimedOut;
-        }
-        match report {
-            Ok(SearchReport::Candidate(phase, candidate)) => {
-                let solution = reconstruct(instance, &candidate, target, end, separation_mm)
-                    .filter(|solution| verify_internal_roundtrip(instance, solution).is_ok());
-                if Instant::now() >= end {
-                    return TargetOutcome::TimedOut;
-                }
-                if let Some(solution) = solution {
-                    return TargetOutcome::Found(solution);
-                }
-                // The initial layout can extend past the sheet. Only a rejected
-                // zero-loss layout at the requested length calls for a wider gap.
-                validator_rejected |= phase == ReportType::Final;
-                let _ = verdicts.send(());
-            }
-            Ok(SearchReport::Finished(best_loss)) => {
-                return TargetOutcome::Missed {
-                    best_loss,
-                    validator_rejected,
-                };
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return unresolved,
-            Err(mpsc::RecvTimeoutError::Timeout) => return TargetOutcome::TimedOut,
-        }
+    fn stop_requested(&self) -> bool {
+        self.attempt_stop.load(Ordering::Acquire)
+            || self.shared.is_cancelled()
+            || self.shared.best_sets() >= self.target_sets
+            || Instant::now() >= self.end
+    }
+}
+
+impl Terminator for AttemptDeadline {
+    fn kill(&self) -> bool {
+        self.stop_requested() || Instant::now() >= self.phase_end
+    }
+
+    fn new_timeout(&mut self, timeout: Duration) {
+        self.phase_end = Instant::now()
+            .checked_add(timeout)
+            .unwrap_or(self.end)
+            .min(self.end);
+    }
+
+    fn timeout_at(&self) -> Option<Instant> {
+        Some(self.phase_end)
     }
 }
 
@@ -388,15 +386,6 @@ impl Drop for CancelOnDrop {
 struct SearchDeadline {
     end: Instant,
     cancelled: Arc<AtomicBool>,
-}
-
-impl SearchDeadline {
-    fn new(end: Instant) -> Self {
-        Self {
-            end,
-            cancelled: Arc::new(AtomicBool::new(false)),
-        }
-    }
 }
 
 impl Terminator for SearchDeadline {
@@ -415,30 +404,47 @@ impl Terminator for SearchDeadline {
     }
 }
 
-enum SearchReport {
-    Candidate(ReportType, Box<SPSolution>),
-    Finished(f32),
-}
+struct StopOptimization;
 
 struct CandidateListener {
-    reports: Sender<SearchReport>,
+    reports: SyncSender<SPSolution>,
     feedback: Receiver<()>,
-    deadline: SearchDeadline,
+    stop: AttemptDeadline,
+    max_report_width: f64,
+}
+
+impl CandidateListener {
+    fn check_stop(&self) {
+        if self.stop.stop_requested() {
+            // The pinned Separator checks Terminator between strikes. The progress
+            // hook also lets us stop between iterations without a panic hook.
+            resume_unwind(Box::new(StopOptimization));
+        }
+    }
 }
 
 impl SolutionListener for CandidateListener {
     fn report(&mut self, phase: ReportType, solution: &SPSolution) {
-        if matches!(phase, ReportType::ExplFeas | ReportType::Final)
-            && !self.deadline.kill()
-            && self
-                .reports
-                .send(SearchReport::Candidate(phase, Box::new(solution.clone())))
-                .is_ok()
+        self.check_stop();
+        if matches!(
+            phase,
+            ReportType::ExplFeas | ReportType::CmprFeas | ReportType::Final
+        ) && f64::from(solution.strip_width()) <= self.max_report_width
+            && self.reports.send(solution.clone()).is_ok()
         {
             let _ = self
                 .feedback
-                .recv_timeout(self.deadline.end.saturating_duration_since(Instant::now()));
+                .recv_timeout(self.stop.end.saturating_duration_since(Instant::now()));
+            self.check_stop();
         }
+    }
+
+    fn report_phase(&mut self, _: OptimizationPhase) {
+        self.check_stop();
+    }
+
+    fn report_separation_progress(&mut self, _: SeparationProgress) {
+        self.check_stop();
     }
 }
 
@@ -447,36 +453,55 @@ fn search_target(
     max_width: f32,
     seed: u64,
     tier: RotationTier,
-    listener: &mut CandidateListener,
-) -> f32 {
-    let deadline = listener.deadline.clone();
-    if deadline.kill() {
-        return f32::INFINITY;
+    n_workers: usize,
+    mut listener: CandidateListener,
+) {
+    let mut stop = listener.stop.clone();
+    if stop.kill() {
+        return;
     }
     let Some(instance) = import_target(&input) else {
-        return f32::INFINITY;
+        return;
     };
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
-    let Some(mut problem) = construct(instance, max_width, max_width, &mut rng, &deadline) else {
-        return f32::INFINITY;
+    // The upstream constructor has no terminator. Supply a feasible snapshot
+    // from our deadline-aware construction instead.
+    let Some(problem) = construct(instance.clone(), max_width, max_width, &mut rng, &stop) else {
+        return;
     };
-    listener.report(ReportType::ExplFeas, &problem.save());
-    if deadline.kill() || problem.change_strip_width(max_width).is_err() {
-        return f32::INFINITY;
+    let remaining = stop.end.saturating_duration_since(Instant::now());
+    if remaining.is_zero() || stop.kill() {
+        return;
     }
-
-    // This target fits as soon as collisions at the sheet length are resolved.
-    // Shrinking the strip further cannot increase the count for this target.
-    let mut settings = DEFAULT_SPARROW_CONFIG.expl_cfg.separator_config;
-    settings.iter_no_imprv_limit =
-        tier.iteration_limit(deadline.end.saturating_duration_since(Instant::now()));
-    let mut separator = Separator::new(problem, rng, settings);
-    let (solution, collisions) = separator.separate(&deadline, listener);
-    let best_loss = collisions.get_total_loss();
-    if best_loss == 0.0 {
-        listener.report(ReportType::Final, &solution);
+    let initial = problem.save();
+    let mut config = DEFAULT_SPARROW_CONFIG;
+    config.expl_cfg.time_limit = remaining.mul_f64(0.8);
+    config.cmpr_cfg.time_limit = remaining - config.expl_cfg.time_limit;
+    config.expl_cfg.shrink_step =
+        (1.0 - max_width / initial.strip_width()).clamp(config.expl_cfg.shrink_step, 0.015);
+    for settings in [
+        &mut config.expl_cfg.separator_config,
+        &mut config.cmpr_cfg.separator_config,
+    ] {
+        settings.n_workers = n_workers;
+        settings.iter_no_imprv_limit = settings
+            .iter_no_imprv_limit
+            .min(tier.iteration_limit(remaining));
     }
-    best_loss
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+        optimize(
+            instance,
+            rng,
+            &mut listener,
+            &mut stop,
+            &config.expl_cfg,
+            &config.cmpr_cfg,
+            Some(&initial),
+        )
+    })) && !payload.is::<StopOptimization>()
+    {
+        resume_unwind(payload);
+    }
 }
 
 fn import_target(input: &ExtSPInstance) -> Option<SPInstance> {
@@ -494,7 +519,7 @@ fn construct(
     start_width: f32,
     max_width: f32,
     rng: &mut Xoshiro256PlusPlus,
-    deadline: &SearchDeadline,
+    deadline: &impl Terminator,
 ) -> Option<SPProblem> {
     let mut problem = SPProblem::new(instance.clone()).ok()?;
     problem.change_strip_width(start_width).ok()?;
@@ -614,18 +639,29 @@ pub(crate) fn solve_strip_cell(
     deadline: Instant,
     cancelled: Arc<AtomicBool>,
 ) -> Option<CellLayout> {
+    solve_strip_cell_until(instance, k_sets, seed, deadline, cancelled, || false)
+}
+
+pub(crate) fn solve_strip_cell_until(
+    instance: &Instance,
+    k_sets: usize,
+    seed: u64,
+    deadline: Instant,
+    cancelled: Arc<AtomicBool>,
+    should_stop: impl Fn() -> bool,
+) -> Option<CellLayout> {
     let (reports, candidates) = mpsc::channel();
     let _cancel_on_exit = CancelOnDrop(Arc::clone(&cancelled));
     let deadline = SearchDeadline {
         end: deadline,
         cancelled,
     };
-    if k_sets == 0 || deadline.kill() {
+    if k_sets == 0 || deadline.kill() || should_stop() {
         return None;
     }
 
     // Cells are repeated on tight boundaries, so use the larger reconstruction margin.
-    let gap = RETRY_ITEM_SEPARATION;
+    let gap = CELL_GAP_MM;
     let input = target_instance(instance, k_sets, gap, RotationTier::Continuous)?;
     let max_width = strip_extent(instance.length_mm(), gap);
     let worker_deadline = deadline.clone();
@@ -635,11 +671,11 @@ pub(crate) fn solve_strip_cell(
         .ok()?;
 
     let mut best = None::<CellLayout>;
-    while !deadline.kill() {
+    while !deadline.kill() && !should_stop() {
         let wait = deadline
             .end
             .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(20));
+            .min(REPORT_POLL);
         match candidates.recv_timeout(wait) {
             Ok(candidate) => {
                 if let Some(cell) = reconstruct(instance, &candidate, k_sets, deadline.end, gap)
@@ -783,13 +819,7 @@ mod tests {
         );
         let config = DEFAULT_SPARROW_CONFIG;
         let importer = Importer::new(config.cde_config, None, None);
-        let input = target_instance(
-            &instance,
-            1,
-            RETRY_ITEM_SEPARATION,
-            RotationTier::Continuous,
-        )
-        .unwrap();
+        let input = target_instance(&instance, 1, CELL_GAP_MM, RotationTier::Continuous).unwrap();
         let model = import_instance(&importer, &input).unwrap();
         let mut problem = SPProblem::new(model).unwrap();
         problem
@@ -912,7 +942,7 @@ mod tests {
             ),
             (RotationTier::Continuous, ExtRotation::Continuous {}),
         ] {
-            let input = target_instance(&instance, 1, MIN_ITEM_SEPARATION, tier).unwrap();
+            let input = target_instance(&instance, 1, FULL_SHEET_GAP_MM, tier).unwrap();
             assert_eq!(input.items[0].base.orientation.rotation, polygon_rotation);
             assert_eq!(
                 input.items[1].base.orientation.rotation,
@@ -920,43 +950,106 @@ mod tests {
             );
 
             // Deadline behavior is tested separately. Allow for contended debug imports.
-            let deadline = SearchDeadline::new(Instant::now() + Duration::from_secs(6));
-            let outcome = find_target(
-                &instance,
-                1,
-                42,
-                deadline.clone(),
-                MIN_ITEM_SEPARATION,
-                tier,
-            );
-            let TargetOutcome::Found(solution) = outcome else {
-                panic!("expected a feasible layout for both rotation tiers");
-            };
-            verify_internal_roundtrip(&instance, &solution).unwrap();
-            assert!(deadline.cancelled.load(Ordering::Relaxed));
+            let shared = Arc::new(SharedIncumbent::new(8, 4800.0, instance.set_area_mm2()));
+            let deadline = AttemptDeadline::new(Instant::now() + Duration::from_secs(6), 1, shared);
+            let (solution, length) = find_target(&instance, 42, &deadline, tier, MAX_WORKERS)
+                .expect("full optimization should find a layout for both rotation tiers");
+            let report = verify_internal_roundtrip(&instance, &solution).unwrap();
+            assert_eq!(report.metrics.used_length_mm, length);
+            assert!(deadline.attempt_stop.load(Ordering::Acquire));
             assert!(deadline.kill());
         }
     }
 
     #[test]
-    fn cancelled_or_expired_search_reports_timeout() {
+    fn cancelled_or_expired_attempt_skips_optimization() {
         let instance = parse(include_str!("../../examples/contest_input.json"));
-        let cancelled = SearchDeadline::new(Instant::now() + Duration::from_secs(1));
-        cancelled.cancelled.store(true, Ordering::Relaxed);
-        let expired = SearchDeadline::new(Instant::now());
+        let shared = Arc::new(SharedIncumbent::new(
+            upper_bound_sets(&instance),
+            9_000_000.0,
+            instance.set_area_mm2(),
+        ));
+        let cancelled = AttemptDeadline::new(
+            Instant::now() + Duration::from_secs(1),
+            1,
+            Arc::clone(&shared),
+        );
+        cancelled.attempt_stop.store(true, Ordering::Release);
+        let expired = AttemptDeadline::new(Instant::now(), 1, shared);
         for deadline in [cancelled, expired] {
-            assert!(matches!(
-                find_target(
-                    &instance,
-                    1,
-                    42,
-                    deadline,
-                    MIN_ITEM_SEPARATION,
-                    RotationTier::Discrete4
-                ),
-                TargetOutcome::TimedOut
-            ));
+            assert!(find_target(&instance, 42, &deadline, RotationTier::Discrete4, 1).is_none());
         }
+    }
+
+    #[test]
+    fn full_r4_optimization_roundtrips_concave_polygons_and_true_circles() {
+        let instance = parse(
+            r#"{"L":130,"W":130,"pieces":[
+                {"id":"L","quantity":1,"vertices":[[0,0],[110,0],[110,25],[25,25],[25,110],[0,110]]},
+                {"id":"C","quantity":1,"radius":18}
+            ]}"#,
+        );
+        let shared = Arc::new(SharedIncumbent::new(
+            upper_bound_sets(&instance),
+            16900.0,
+            instance.set_area_mm2(),
+        ));
+        let stop = AttemptDeadline::new(Instant::now() + Duration::from_secs(6), 1, shared);
+        let (solution, _) = find_target(&instance, 42, &stop, RotationTier::Discrete4, 1).unwrap();
+        let report = verify_internal_roundtrip(&instance, &solution).unwrap();
+        assert_eq!(report.metrics.complete_sets, 1);
+        for pose in &solution.sets[0].placements {
+            if pose.piece_id == "C" {
+                assert_eq!(pose.rotation_deg, 0.0);
+            } else {
+                let turns = pose.rotation_deg / 90.0;
+                assert!((turns - turns.round()).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn lane_uses_continuous_rotation_when_cardinal_angles_cannot_fit_one_set() {
+        let instance = parse(
+            r#"{"L":46,"W":46,"pieces":[
+                {"id":"P","quantity":1,"vertices":[[0,0],[52,0],[52,2],[0,2]]}
+            ]}"#,
+        );
+        let shared = Arc::new(SharedIncumbent::new(
+            upper_bound_sets(&instance),
+            2116.0,
+            instance.set_area_mm2(),
+        ));
+        let (reports, candidates) = mpsc::sync_channel(1);
+        run_sparrow_lane(
+            &instance,
+            42,
+            Instant::now() + Duration::from_secs(5),
+            1,
+            Arc::clone(&shared),
+            reports,
+        );
+        let first = candidates.try_recv().unwrap();
+        assert_eq!(first.sets.len(), 1);
+        let turns = first.sets[0].placements[0].rotation_deg / 90.0;
+        assert!((turns - turns.round()).abs() > 0.1);
+        verify_internal_roundtrip(&instance, &first).unwrap();
+        assert!(shared.best_sets() >= 1);
+    }
+
+    #[test]
+    fn strip_cell_cleanup_only_cancels_its_own_attempt() {
+        let instance = parse(include_str!("../../examples/contest_input.json"));
+        let shared = SharedIncumbent::new(
+            upper_bound_sets(&instance),
+            9_000_000.0,
+            instance.set_area_mm2(),
+        );
+        let stop = shared.new_attempt_stop();
+        assert!(solve_strip_cell(&instance, 1, 42, Instant::now(), Arc::clone(&stop)).is_none());
+        assert!(stop.load(Ordering::Acquire));
+        assert!(!shared.is_cancelled());
+        assert!(!shared.new_attempt_stop().load(Ordering::Acquire));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,11 +14,83 @@ pub struct SolveOptions {
     pub deadline: Instant,
 }
 
+fn is_improvement(sets: usize, length: f64, best_sets: usize, best_length: f64) -> bool {
+    sets > best_sets || (sets == best_sets && length < best_length - 1e-6)
+}
+
+/// Shared, verified incumbent for solver lanes working on the same instance.
+pub struct SharedIncumbent {
+    best_sets: AtomicUsize,
+    cancel_all: AtomicBool,
+    best: Mutex<Option<(Solution, f64)>>,
+    upper_bound: usize,
+    sheet_area_mm2: f64,
+    set_area_mm2: f64,
+}
+
+impl SharedIncumbent {
+    pub fn new(upper_bound: usize, sheet_area_mm2: f64, set_area_mm2: f64) -> Self {
+        Self {
+            best_sets: AtomicUsize::new(0),
+            cancel_all: AtomicBool::new(false),
+            best: Mutex::new(None),
+            upper_bound,
+            sheet_area_mm2,
+            set_area_mm2,
+        }
+    }
+
+    pub fn best_sets(&self) -> usize {
+        self.best_sets.load(Ordering::Acquire)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_all.load(Ordering::Acquire)
+    }
+
+    /// A fresh stop flag owned by a single attempt. Its cleanup can set it freely.
+    pub fn new_attempt_stop(&self) -> Arc<AtomicBool> {
+        Arc::new(AtomicBool::new(self.is_cancelled()))
+    }
+
+    pub fn snapshot(&self) -> Option<(Solution, f64)> {
+        self.best.lock().expect("shared incumbent lock").clone()
+    }
+
+    /// Store a solution whose geometry and metrics have already been verified.
+    pub fn try_accept_verified(&self, solution: Solution, used_length_mm: f64) -> bool {
+        let sets = solution.sets.len();
+        let mut best = self.best.lock().expect("shared incumbent lock");
+        if best.as_ref().is_some_and(|(current, length)| {
+            !is_improvement(sets, used_length_mm, current.sets.len(), *length)
+        }) {
+            return false;
+        }
+        *best = Some((solution, used_length_mm));
+        self.best_sets.store(sets, Ordering::Release);
+        let remaining_area = self.sheet_area_mm2 - sets as f64 * self.set_area_mm2;
+        if sets >= self.upper_bound || remaining_area < 1.03 * self.set_area_mm2 {
+            self.cancel_all.store(true, Ordering::Release);
+        }
+        true
+    }
+
+    pub fn try_update(&self, instance: &Instance, candidate: Solution) -> Option<(Solution, f64)> {
+        let length = verify_internal_roundtrip(instance, &candidate)
+            .ok()?
+            .metrics
+            .used_length_mm;
+        self.try_accept_verified(candidate.clone(), length)
+            .then_some((candidate, length))
+    }
+}
+
 /// The best verified solution seen so far.
 #[derive(Clone, Debug)]
 pub struct BestSolution {
     pub solution: Solution,
     pub complete_sets: usize,
+    pub used_length_mm: f64,
     pub found_ms: f64,
 }
 
@@ -75,17 +148,31 @@ impl SolveContext {
 
     /// Record an already verified solution. Returns whether it became the best one.
     pub fn record_valid(&self, solution: &Solution, complete_sets: usize) -> bool {
+        self.record_valid_with_length(solution, complete_sets, f64::INFINITY)
+    }
+
+    fn record_valid_with_length(
+        &self,
+        solution: &Solution,
+        complete_sets: usize,
+        used_length_mm: f64,
+    ) -> bool {
         let now = self.elapsed_ms();
         let mut inner = self.inner.lock().expect("solve context lock");
         inner.first_valid_ms.get_or_insert(now);
-        let better = inner
-            .best
-            .as_ref()
-            .is_none_or(|best| complete_sets > best.complete_sets);
+        let better = inner.best.as_ref().is_none_or(|best| {
+            is_improvement(
+                complete_sets,
+                used_length_mm,
+                best.complete_sets,
+                best.used_length_mm,
+            )
+        });
         if better {
             inner.best = Some(BestSolution {
                 solution: solution.clone(),
                 complete_sets,
+                used_length_mm,
                 found_ms: now,
             });
         }
@@ -96,7 +183,11 @@ impl SolveContext {
     pub fn offer(&self, instance: &Instance, solution: &Solution) -> OfferOutcome {
         match verify_internal_roundtrip(instance, solution) {
             Ok(report) => {
-                if self.record_valid(solution, report.metrics.complete_sets) {
+                if self.record_valid_with_length(
+                    solution,
+                    report.metrics.complete_sets,
+                    report.metrics.used_length_mm,
+                ) {
                     OfferOutcome::Accepted {
                         complete_sets: report.metrics.complete_sets,
                     }
