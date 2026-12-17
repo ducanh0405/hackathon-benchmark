@@ -80,6 +80,17 @@ export interface GapWarning {
   pointB: Point2D;
 }
 
+export interface PieceCatalogItem {
+  id: string;
+  quantity: number;
+  kind: "polygon" | "circle";
+  vertices?: Point2D[];
+  radius?: number;
+  widthMm: number;
+  heightMm: number;
+  areaMm2: number;
+}
+
 export interface InspectedLayout {
   id?: string;
   label?: string;
@@ -100,6 +111,7 @@ export interface InspectedLayout {
   tightCount: number;
   validationStatus: "valid" | "warning" | "invalid";
   parityVerified: false;
+  pieceCatalog: PieceCatalogItem[];
   pieces: NormalizedPiece[];
   warnings: GapWarning[];
 }

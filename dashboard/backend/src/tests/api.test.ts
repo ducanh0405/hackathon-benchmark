@@ -172,11 +172,28 @@ describe("Backend REST API & Rust CLI integration", () => {
       .set("Origin", "https://untrusted-site.example")
       .expect(403);
 
+    await request(app)
+      .get("/api/health")
+      .set("Origin", "http://localhost.evil.example:5174")
+      .expect(403);
+
     const allowedCors = await request(app)
       .get("/api/health")
       .set("Origin", "http://localhost:5173")
       .expect(200);
     expect(allowedCors.headers["access-control-allow-origin"]).toBe("http://localhost:5173");
+
+    const fallbackPortCors = await request(app)
+      .get("/api/health")
+      .set("Origin", "http://127.0.0.1:5174")
+      .expect(200);
+    expect(fallbackPortCors.headers["access-control-allow-origin"]).toBe("http://127.0.0.1:5174");
+
+    const fallbackLocalhostCors = await request(app)
+      .get("/api/health")
+      .set("Origin", "http://localhost:5174")
+      .expect(200);
+    expect(fallbackLocalhostCors.headers["access-control-allow-origin"]).toBe("http://localhost:5174");
 
     await request(app)
       .post("/api/layouts/inspect")

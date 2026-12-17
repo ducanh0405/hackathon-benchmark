@@ -31,6 +31,19 @@ function buildAllowedOrigins(): Set<string> {
   return origins;
 }
 
+function isAllowedOrigin(origin: string, allowedOrigins: Set<string>): boolean {
+  if (allowedOrigins.has(origin)) return true;
+  try {
+    const parsed = new URL(origin);
+    const isLoopback = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
+    const validPort =
+      parsed.port === "" || (/^\d+$/.test(parsed.port) && Number(parsed.port) >= 1 && Number(parsed.port) <= 65535);
+    return parsed.protocol === "http:" && isLoopback && validPort && parsed.origin === origin;
+  } catch {
+    return false;
+  }
+}
+
 export function createApp(repoRoot?: string): AppDependencies {
   const paths = buildPaths(repoRoot);
   const csvStore = new CsvStore(paths);
@@ -41,7 +54,7 @@ export function createApp(repoRoot?: string): AppDependencies {
   app.use(
     cors({
       origin(origin, callback) {
-        if (!origin || allowedOrigins.has(origin)) {
+        if (!origin || isAllowedOrigin(origin, allowedOrigins)) {
           callback(null, true);
         } else {
           callback(new HttpError(403, `Origin not allowed: ${origin}`));

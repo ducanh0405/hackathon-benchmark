@@ -7,6 +7,7 @@ import type {
   InternalSolution,
   NormalizedPiece,
   OfficialSolution,
+  PieceCatalogItem,
   Point2D,
 } from "@gltech/shared";
 
@@ -235,12 +236,35 @@ export function inspectLayoutData(
   }
 
   const pieceMap = new Map(instance.pieces.map((p) => [p.id, p]));
+  const pieceCatalog: PieceCatalogItem[] = [];
   let setAreaMm2 = 0;
   for (const p of instance.pieces) {
     if ("vertices" in p && Array.isArray(p.vertices)) {
-      setAreaMm2 += polygonAreaMm2(p.vertices) * p.quantity;
+      const areaMm2 = polygonAreaMm2(p.vertices);
+      const bbox = computeBbox(p.vertices);
+      setAreaMm2 += areaMm2 * p.quantity;
+      pieceCatalog.push({
+        id: p.id,
+        quantity: p.quantity,
+        kind: "polygon",
+        vertices: p.vertices,
+        widthMm: Math.max(0, bbox.maxX - bbox.minX),
+        heightMm: Math.max(0, bbox.maxY - bbox.minY),
+        areaMm2,
+      });
     } else if ("radius" in p && Number.isFinite(p.radius)) {
-      setAreaMm2 += Math.PI * p.radius * p.radius * p.quantity;
+      const areaMm2 = Math.PI * p.radius * p.radius;
+      const diameter = p.radius * 2;
+      setAreaMm2 += areaMm2 * p.quantity;
+      pieceCatalog.push({
+        id: p.id,
+        quantity: p.quantity,
+        kind: "circle",
+        radius: p.radius,
+        widthMm: diameter,
+        heightMm: diameter,
+        areaMm2,
+      });
     }
   }
 
@@ -503,6 +527,7 @@ export function inspectLayoutData(
     tightCount,
     validationStatus,
     parityVerified: false,
+    pieceCatalog,
     pieces,
     warnings,
   };

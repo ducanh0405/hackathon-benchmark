@@ -15,6 +15,7 @@ import { api } from "../../api/client.js";
 import { formatInt, formatNumber, Panel, StatusPill } from "../../components/ui/Primitives.js";
 import { fmt, type Dictionary } from "../../i18n/index.js";
 import { NestingCanvas, SET_PALETTE } from "./NestingCanvas.js";
+import { PieceCatalogGrid } from "./PieceCatalogGrid.js";
 import { fitViewportToSheet, type SheetViewport, zoomViewportAroundPoint } from "./viewport.js";
 
 interface InspectorViewProps {
@@ -54,7 +55,6 @@ export function InspectorView({
   const [viewport, setViewport] = useState<SheetViewport | null>(null);
   const [compareViewport, setCompareViewport] = useState<SheetViewport | null>(null);
   const [adHocMode, setAdHocMode] = useState(false);
-  const [showAllWarnings, setShowAllWarnings] = useState(false);
 
   const [uploadOpen, setUploadOpen] = useState(false);
   const [inputText, setInputText] = useState("");
@@ -748,46 +748,6 @@ export function InspectorView({
             )}
           </Panel>
 
-          {layoutA && layoutA.warnings.length > 0 && (
-            <Panel className="p-4">
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold">{t.inspector.gapAlertsTitle}</h2>
-                {layoutA.warnings.length > 12 && (
-                  <button
-                    type="button"
-                    onClick={() => setShowAllWarnings((v) => !v)}
-                    className="cursor-pointer text-xs font-medium text-[var(--primary)] hover:underline"
-                  >
-                    {showAllWarnings
-                      ? t.common.close
-                      : fmt(t.inspector.showAllWarnings, { n: layoutA.warnings.length })}
-                  </button>
-                )}
-              </div>
-              <div className="max-h-36 space-y-1 overflow-y-auto text-xs font-mono-num">
-                {(showAllWarnings ? layoutA.warnings : layoutA.warnings.slice(0, 12)).map((w, idx) => (
-                  <div
-                    key={`${w.pieceAIndex}-${w.pieceBIndex}-${idx}`}
-                    className="flex items-center justify-between rounded bg-[var(--surface-muted)] px-2 py-1"
-                  >
-                    <span>
-                      S{w.setA}:{w.pieceAId} ↔ S{w.setB}:{w.pieceBId}
-                    </span>
-                    <span
-                      className={
-                        w.severity === "violation"
-                          ? "font-semibold text-[var(--danger)]"
-                          : "font-semibold text-[var(--accent)]"
-                      }
-                    >
-                      {w.distanceMm.toFixed(4)} mm
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </Panel>
-          )}
-
           <Panel className="p-4">
             <div className="mb-2 flex items-center justify-between">
               <h2 className="text-sm font-semibold">
@@ -852,6 +812,19 @@ export function InspectorView({
           </Panel>
         </div>
       </div>
+
+      {layoutA && layoutA.pieceCatalog.length > 0 && (
+        <PieceCatalogGrid
+          t={t}
+          items={layoutA.pieceCatalog}
+          setAreaMm2={layoutA.setAreaMm2}
+          selectedPieceId={selectedPiece?.pieceId ?? null}
+          onSelectPieceId={(pieceId) => {
+            const match = layoutA.pieces.find((p) => p.pieceId === pieceId) ?? null;
+            setSelectedPiece(match);
+          }}
+        />
+      )}
     </div>
   );
 }

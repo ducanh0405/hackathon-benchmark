@@ -29,6 +29,23 @@ describe("geometry inspection", () => {
     expect(inspected.violationCount).toBe(0);
     expect(inspected.validationStatus).toBe("valid");
     expect(inspected.wasteAreaMm2).toBeCloseTo(9_000_000 - (9600 + Math.PI * 2500), 6);
+    expect(inspected.pieceCatalog).toHaveLength(2);
+    expect(inspected.pieceCatalog[0]).toMatchObject({
+      id: "R1",
+      quantity: 2,
+      kind: "polygon",
+      widthMm: 60,
+      heightMm: 80,
+      areaMm2: 4800,
+    });
+    expect(inspected.pieceCatalog[1]).toMatchObject({
+      id: "C1",
+      quantity: 1,
+      kind: "circle",
+      radius: 50,
+      widthMm: 100,
+      heightMm: 100,
+    });
   });
 
   it("transforms internal placements accurately and flags gap violations < 1 mm", () => {
