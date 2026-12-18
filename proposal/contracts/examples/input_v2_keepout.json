@@ -1,0 +1,31 @@
+{
+  "schema": "input/2.0",
+  "L": 6000,
+  "W": 1500,
+  "pieces": [
+    {
+      "id": "R1",
+      "quantity": 2,
+      "vertices": [[0, 0], [60, 0], [60, 80], [0, 80]]
+    },
+    {
+      "id": "C1",
+      "quantity": 1,
+      "radius": 50
+    }
+  ],
+  "keep_out": [
+    {
+      "id": "defect_1",
+      "polygon": [[400, 200], [520, 200], [520, 300], [400, 300]],
+      "margin_mm": 10,
+      "source": "cv"
+    },
+    {
+      "id": "defect_2",
+      "polygon": [[1200, 800], [1350, 800], [1350, 920], [1200, 920]],
+      "margin_mm": 5,
+      "source": "manual"
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cut_path.schema.json",
+  "title": "Fabric Cutting Path v2",
+  "type": "object",
+  "required": ["schema", "layout_ref", "order", "idle_mm", "method"],
+  "additionalProperties": false,
+  "$defs": {
+    "point": {
+      "type": "array",
+      "items": { "type": "number" },
+      "minItems": 2,
+      "maxItems": 2
+    }
+  },
+  "properties": {
+    "schema": { "const": "cut_path/2.0" },
+    "layout_ref": { "type": "string", "minLength": 1 },
+    "order": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["set_id", "piece_id", "index", "entry_xy", "exit_xy"],
+        "additionalProperties": false,
+        "properties": {
+          "set_id": { "type": "integer", "minimum": 0 },
+          "piece_id": { "type": "string", "minLength": 1 },
+          "index": { "type": "integer", "minimum": 0 },
+          "entry_xy": { "$ref": "#/$defs/point" },
+          "exit_xy": { "$ref": "#/$defs/point" }
+        }
+      }
+    },
+    "idle_mm": { "type": "number", "minimum": 0 },
+    "method": { "type": "string", "minLength": 1 }
+  }
+}
