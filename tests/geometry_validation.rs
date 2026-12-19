@@ -51,6 +51,56 @@ fn normalize_preserves_geometry_order_and_allows_collinear_and_closing_vertices(
 }
 
 #[test]
+fn generic_profile_enforces_opt_in_angles_and_defect_clearance() {
+    let json = r#"{
+        "L": 20,
+        "W": 10,
+        "allowed_angles": [90],
+        "defects": [{"x": 2, "y": 2, "w": 3, "h": 3}],
+        "pieces": [{"id": "square", "quantity": 1, "vertices": [[0,0],[2,0],[2,2],[0,2]]}]
+    }"#;
+    let instance = input(json);
+    let disallowed_angle = Solution {
+        sets: vec![PlacedSet {
+            placements: vec![Placement {
+                piece_id: "square".to_owned(),
+                rotation_deg: 0.0,
+                translation_mm: [10.0, 5.0],
+            }],
+        }],
+    };
+    assert_eq!(
+        validate(&instance, &disallowed_angle).unwrap_err().code,
+        "disallowed_angle"
+    );
+
+    let defect_overlap = Solution {
+        sets: vec![PlacedSet {
+            placements: vec![Placement {
+                piece_id: "square".to_owned(),
+                rotation_deg: 90.0,
+                translation_mm: [2.5, 2.5],
+            }],
+        }],
+    };
+    assert_eq!(
+        validate(&instance, &defect_overlap).unwrap_err().code,
+        "defect_conflict"
+    );
+
+    let clear_placement = Solution {
+        sets: vec![PlacedSet {
+            placements: vec![Placement {
+                piece_id: "square".to_owned(),
+                rotation_deg: 450.0,
+                translation_mm: [10.0, 5.0],
+            }],
+        }],
+    };
+    assert!(validate(&instance, &clear_placement).is_ok());
+}
+
+#[test]
 fn bad_input_reports_schema_field_and_piece() {
     for (json, expected_field, expected_id) in [
         (

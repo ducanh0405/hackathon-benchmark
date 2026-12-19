@@ -9,7 +9,7 @@ use serde::de::{DeserializeOwned, MapAccess, Visitor, value::MapAccessDeserializ
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
-use super::model::{Circle, Instance, PieceType, Point, Polygon, Shape, Solution};
+use super::model::{Circle, DefectRect, Instance, PieceType, Point, Polygon, Shape, Solution};
 use crate::contest::rules::{self as contest_rules, Profile};
 use crate::validation::geometry::{
     between, edges, finite_point, orientation, segments_intersect, signed_area, subtract,
@@ -70,6 +70,10 @@ struct RawInstance {
     length_mm: InputNumber,
     #[serde(rename = "W")]
     width_mm: InputNumber,
+    #[serde(default)]
+    allowed_angles: Option<Vec<f64>>,
+    #[serde(default)]
+    defects: Option<Vec<DefectRect>>,
     #[serde(deserialize_with = "deserialize_objects")]
     pieces: Vec<RawPiece>,
 }
@@ -222,6 +226,13 @@ pub fn parse_instance_with_profile(
         error
     })?;
     let contest = profile == Profile::Contest;
+    if contest && (raw.allowed_angles.is_some() || raw.defects.is_some()) {
+        return Err(InputError::new(
+            file,
+            "generic_only_constraint",
+            "allowed_angles and defects are only supported by the generic profile",
+        ));
+    }
     for (field, dimension, expected) in [
         ("L", &raw.length_mm, contest_rules::LENGTH_MM),
         ("W", &raw.width_mm, contest_rules::WIDTH_MM),
@@ -251,6 +262,43 @@ pub fn parse_instance_with_profile(
             "sheet area is outside the supported numeric range",
         )
         .at("L, W"));
+    }
+    if raw
+        .allowed_angles
+        .as_ref()
+        .is_some_and(|angles| angles.iter().any(|angle| !angle.is_finite()))
+    {
+        return Err(InputError::new(
+            file,
+            "invalid_allowed_angles",
+            "rotation angles must be finite numbers",
+        )
+        .at("allowed_angles"));
+    }
+    if let Some(defects) = &raw.defects {
+        for (index, defect) in defects.iter().enumerate() {
+            let inside_sheet = defect.x >= 0.0
+                && defect.y >= 0.0
+                && defect.w > 0.0
+                && defect.h > 0.0
+                && (defect.x + defect.w).is_finite()
+                && (defect.y + defect.h).is_finite()
+                && defect.x + defect.w <= raw.length_mm.value
+                && defect.y + defect.h <= raw.width_mm.value;
+            if !defect.x.is_finite()
+                || !defect.y.is_finite()
+                || !defect.w.is_finite()
+                || !defect.h.is_finite()
+                || !inside_sheet
+            {
+                return Err(InputError::new(
+                    file,
+                    "invalid_defect",
+                    "defect rectangles must have finite positive dimensions within the sheet",
+                )
+                .at(format!("defects[{index}]")));
+            }
+        }
     }
     if raw.pieces.is_empty() {
         return Err(
@@ -395,6 +443,8 @@ pub fn parse_instance_with_profile(
         profile,
         length_mm: raw.length_mm.value,
         width_mm: raw.width_mm.value,
+        allowed_angles: raw.allowed_angles,
+        defects: raw.defects,
         pieces,
         piece_indices,
         set_area_mm2,
