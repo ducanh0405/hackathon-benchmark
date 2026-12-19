@@ -1,0 +1,31 @@
+{
+  "schema": "prediction/2.0",
+  "input_ref": "data/train/set_000327.json",
+  "model": "ridge_v1",
+  "features": {
+    "sheet_width_mm": 1500.0,
+    "sheet_area_mm2": 9000000.0,
+    "set_area_mm2": 274900.484,
+    "n_max": 32,
+    "piece_types": 7,
+    "total_pieces_per_set": 17,
+    "total_vertices_per_set": 758,
+    "concavity": 0.147695
+  },
+  "predicted": {
+    "sets": 26.72,
+    "waste_area_mm2": 1656029.56,
+    "cut_time_s": 2218.63,
+    "cost_vnd": 4519545.0
+  },
+  "assumptions": {
+    "cut_speed_mm_s": 120.0,
+    "rapid_speed_mm_s": 400.0,
+    "pierce_time_s": 0.25,
+    "material_vnd_per_m2": 420000.0,
+    "machine_vnd_per_min": 15000.0,
+    "labor_vnd_per_min": 5000.0,
+    "assumptions_note": "Gia dinh (mock) cho proposal, chua co so lieu thuc do tu xuong cat.",
+    "used_layout_ref": null
+  }
+}
