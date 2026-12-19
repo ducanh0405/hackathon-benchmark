@@ -1,0 +1,29 @@
+{
+  "schema": "cut_path/2.0",
+  "layout_ref": "proposal/contracts/examples/layout_v2.json",
+  "order": [
+    {
+      "set_id": 1,
+      "piece_id": "R1",
+      "index": 0,
+      "entry_xy": [0, 0],
+      "exit_xy": [0, 0]
+    },
+    {
+      "set_id": 1,
+      "piece_id": "R1",
+      "index": 1,
+      "entry_xy": [100, 0],
+      "exit_xy": [100, 0]
+    },
+    {
+      "set_id": 1,
+      "piece_id": "C1",
+      "index": 2,
+      "entry_xy": [210, 50],
+      "exit_xy": [210, 50]
+    }
+  ],
+  "idle_mm": 220.83,
+  "method": "nearest_neighbor_2opt"
+}

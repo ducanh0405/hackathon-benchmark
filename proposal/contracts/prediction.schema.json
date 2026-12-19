@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "prediction.schema.json",
+  "title": "Cost and Output Prediction v2",
+  "type": "object",
+  "required": ["schema", "input_ref", "model", "features", "predicted", "assumptions"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": "prediction/2.0" },
+    "input_ref": { "type": "string", "minLength": 1 },
+    "model": { "type": "string", "minLength": 1 },
+    "features": { "type": "object" },
+    "predicted": {
+      "type": "object",
+      "required": ["sets", "waste_area_mm2", "cut_time_s", "cost_vnd"],
+      "additionalProperties": false,
+      "properties": {
+        "sets": { "type": "number", "minimum": 0 },
+        "waste_area_mm2": { "type": "number", "minimum": 0 },
+        "cut_time_s": { "type": "number", "minimum": 0 },
+        "cost_vnd": { "type": "number", "minimum": 0 }
+      }
+    },
+    "assumptions": { "type": "object" }
+  }
+}
