@@ -19,6 +19,7 @@
 __pycache__/
 *.pyc
 /.agent/skills/
+/.opencode/
 .impeccable/
 /dashboard/node_modules/
 /dashboard/**/node_modules/
