@@ -5,6 +5,7 @@ export type FunctionGroup =
   | "layouts"
   | "benchmark"
   | "checker"
+  | "toolpath"
   | "system";
 
 export interface CapabilityDescriptor {

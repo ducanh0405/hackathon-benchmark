@@ -11,14 +11,15 @@ from typing import Any
 
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_INPUT = ROOT / "results" / "local_hybrid.csv.layouts"
+DEFAULT_LAYOUT_DIR = ROOT / "results" / "local_hybrid.csv.layouts"
+DEFAULT_DEFINITION_INPUT = ROOT / "examples" / "contest_input.json"
 REPORT_PATH = ROOT / "docs" / "toolpath_results.md"
 PLOT_PATH = ROOT / "docs" / "toolpath_comparison.png"
 RUN1_PLOT_PATH = ROOT / "docs" / "toolpath_run1_comparison.png"
+TOOLPATH_DIR = ROOT / "results" / "toolpath"
 RUN1_SHEET_WIDTH = 6_000.0
 RUN1_SHEET_HEIGHT = 1_500.0
-# Confirmed circle geometry for the default layouts: examples/contest_input.json.
-CIRCLE_RADII_MM = {"C1": 50.0}
+MAX_POLYGON_CANDIDATES = 24
 
 Point = tuple[float, float]
 
@@ -63,22 +64,35 @@ def representative_point(placement: dict[str, Any]) -> Point:
     raise ValueError("placement must contain either 'center' or 'vertices'")
 
 
-def circle_radius(placement: dict[str, Any]) -> float:
-    radius = placement.get("radius", CIRCLE_RADII_MM.get(placement.get("piece_id")))
+def circle_radius(placement: dict[str, Any], circle_radii: dict[Any, Any]) -> float:
+    radius = placement.get("radius")
     if radius is None:
-        raise ValueError(f"no positive radius available for circle {placement.get('piece_id')!r}")
+        radius = circle_radii.get(placement.get("piece_id"))
+    if radius is None:
+        raise ValueError(
+            f"circle piece_id {placement.get('piece_id')!r} has no radius in placement or input"
+        )
     radius_value = float(radius)
     if not math.isfinite(radius_value) or radius_value <= 0:
         raise ValueError(f"no positive radius available for circle {placement.get('piece_id')!r}")
     return radius_value
 
 
-def boundary_candidates(placement: dict[str, Any]) -> list[Point]:
+def boundary_candidates(
+    placement: dict[str, Any], circle_radii: dict[Any, Any]
+) -> list[Point]:
     if "vertices" in placement:
-        return [finite_point(point[0], point[1]) for point in placement["vertices"]]
+        vertices = placement["vertices"]
+        points = [finite_point(point[0], point[1]) for point in vertices]
+        if not points:
+            raise ValueError(f"polygon piece_id {placement.get('piece_id')!r} has no vertices")
+        if len(points) > MAX_POLYGON_CANDIDATES:
+            step = len(points) / MAX_POLYGON_CANDIDATES
+            points = [points[int(index * step)] for index in range(MAX_POLYGON_CANDIDATES)]
+        return points
 
     center = representative_point(placement)
-    radius = circle_radius(placement)
+    radius = circle_radius(placement, circle_radii)
     return [
         finite_point(
             center[0] + radius * math.cos(2.0 * math.pi * index / 12),
@@ -98,38 +112,65 @@ def rapid_segments(
     segments = []
     total_distance = 0.0
     for first, second in zip(route, route[1:]):
-        start, end = min(
-            ((point_a, point_b) for point_a in candidates[first] for point_b in candidates[second]),
-            key=lambda pair: distance(pair[0], pair[1]),
-        )
+        start, end, segment_distance = closest_boundary_pair(candidates[first], candidates[second])
         segments.append((start, end))
-        total_distance += distance(start, end)
+        total_distance += segment_distance
     return segments, total_distance
 
 
-def nearest_neighbor(points: list[Point]) -> list[int]:
+def center_distance_matrix(points: list[Point]) -> Any:
+    import numpy as np
+
+    coordinates = np.asarray(points, dtype=float)
+    differences = coordinates[:, None, :] - coordinates[None, :, :]
+    return np.hypot(differences[:, :, 0], differences[:, :, 1])
+
+
+def nearest_neighbor(
+    points: list[Point], start: int | None = None, distance_matrix: Any = None,
+    home: Point = (0.0, 0.0),
+) -> list[int]:
     if not points:
         return []
-    remaining = set(range(len(points)))
-    current = min(remaining, key=lambda index: distance((0.0, 0.0), points[index]))
+    import numpy as np
+
+    coordinates = np.asarray(points, dtype=float)
+    remaining = np.ones(len(points), dtype=bool)
+    current = (
+        min(range(len(points)), key=lambda index: distance(home, points[index]))
+        if start is None
+        else start
+    )
     route = [current]
-    remaining.remove(current)
-    while remaining:
-        current = min(remaining, key=lambda index: distance(points[route[-1]], points[index]))
+    remaining[current] = False
+    while remaining.any():
+        if distance_matrix is None:
+            delta = coordinates - coordinates[current]
+            available_distances = np.hypot(delta[:, 0], delta[:, 1])
+        else:
+            available_distances = distance_matrix[current].copy()
+        available_distances[~remaining] = np.inf
+        current = int(np.argmin(available_distances))
         route.append(current)
-        remaining.remove(current)
+        remaining[current] = False
     return route
 
 
-def two_opt(route: list[int], points: list[Point]) -> list[int]:
+def two_opt(
+    route: list[int], points: list[Point], distance_matrix: Any = None, fast: bool = False
+) -> list[int]:
     """Apply bounded best-improvement 2-opt to the open travel path."""
     if len(route) < 4:
         return route.copy()
 
     route = route.copy()
     large_layout = len(route) > 1_000
-    max_iterations = 2 if large_layout else 10
-    max_checks_per_iteration = 250_000
+    if fast:
+        max_iterations = 2 if large_layout else 4 if len(route) > 50 else 10
+        max_checks_per_iteration = 20_000 if large_layout else 5_000
+    else:
+        max_iterations = 2 if large_layout else 10
+        max_checks_per_iteration = 250_000
     left_stride = max(1, math.ceil((len(route) - 2) / 1_000))
     left_indices = range(0, len(route) - 2, left_stride)
     checks_per_left = max(1, max_checks_per_iteration // len(left_indices))
@@ -138,15 +179,25 @@ def two_opt(route: list[int], points: list[Point]) -> list[int]:
         best_gain = 0.0
         best_pair: tuple[int, int] | None = None
         for left in left_indices:
-            old_first_edge = distance(points[route[left]], points[route[left + 1]])
+            if distance_matrix is None:
+                old_first_edge = distance(points[route[left]], points[route[left + 1]])
+            else:
+                old_first_edge = distance_matrix[route[left], route[left + 1]]
             remaining = len(route) - left - 2
             right_stride = max(1, math.ceil(remaining / checks_per_left))
             for right in range(left + 2, len(route), right_stride):
                 old_distance = old_first_edge
-                new_distance = distance(points[route[left]], points[route[right]])
+                if distance_matrix is None:
+                    new_distance = distance(points[route[left]], points[route[right]])
+                else:
+                    new_distance = distance_matrix[route[left], route[right]]
                 if right + 1 < len(route):
-                    old_distance += distance(points[route[right]], points[route[right + 1]])
-                    new_distance += distance(points[route[left + 1]], points[route[right + 1]])
+                    if distance_matrix is None:
+                        old_distance += distance(points[route[right]], points[route[right + 1]])
+                        new_distance += distance(points[route[left + 1]], points[route[right + 1]])
+                    else:
+                        old_distance += distance_matrix[route[right], route[right + 1]]
+                        new_distance += distance_matrix[route[left + 1], route[right + 1]]
                 gain = old_distance - new_distance
                 if gain > best_gain:
                     best_gain = gain
@@ -159,14 +210,204 @@ def two_opt(route: list[int], points: list[Point]) -> list[int]:
     return route
 
 
-def read_layout(path: Path) -> tuple[list[dict[str, Any]], list[Point], list[list[Point]]]:
+def read_layout(
+    path: Path, circle_radii: dict[Any, Any]
+) -> tuple[list[dict[str, Any]], list[Point], list[list[Point]]]:
     data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{path.name}: expected a top-level JSON object")
     placements = data.get("placements")
     if not isinstance(placements, list):
         raise ValueError(f"{path.name}: expected a top-level 'placements' array")
-    points = [representative_point(placement) for placement in placements]
-    candidates = [boundary_candidates(placement) for placement in placements]
+    points = []
+    candidates = []
+    for index, placement in enumerate(placements):
+        if not isinstance(placement, dict):
+            raise ValueError(f"{path.name}: placement at index {index} must be an object")
+        piece_id = placement.get("piece_id")
+        try:
+            points.append(representative_point(placement))
+            candidates.append(boundary_candidates(placement, circle_radii))
+        except (IndexError, TypeError, ValueError) as error:
+            raise ValueError(
+                f"{path.name}: invalid placement piece_id {piece_id!r}: {error}"
+            ) from error
     return placements, points, candidates
+
+
+def nearest_boundary_point(point: Point, candidates: list[Point]) -> tuple[Point, float]:
+    nearest = min(candidates, key=lambda candidate: distance(point, candidate))
+    return nearest, distance(point, nearest)
+
+
+def closest_boundary_pair(first: list[Point], second: list[Point]) -> tuple[Point, Point, float]:
+    import numpy as np
+
+    first_points = np.asarray(first, dtype=float)
+    second_points = np.asarray(second, dtype=float)
+    delta_x = first_points[:, None, 0] - second_points[None, :, 0]
+    delta_y = first_points[:, None, 1] - second_points[None, :, 1]
+    squared_distances = delta_x * delta_x + delta_y * delta_y
+    flat_index = int(np.argmin(squared_distances))
+    first_index, second_index = divmod(flat_index, len(second))
+    return (
+        first[first_index],
+        second[second_index],
+        math.sqrt(float(squared_distances[first_index, second_index])),
+    )
+
+
+def route_boundary_segments(
+    route: list[int], candidates: list[list[Point]], pair_cache: dict[tuple[int, int], tuple[Point, Point, float]]
+) -> tuple[list[tuple[Point, Point]], float]:
+    segments: list[tuple[Point, Point]] = []
+    total_distance = 0.0
+    for first, second in zip(route, route[1:]):
+        key = (min(first, second), max(first, second))
+        if key not in pair_cache:
+            start, end, segment_distance = closest_boundary_pair(
+                candidates[key[0]], candidates[key[1]]
+            )
+            if first > second:
+                start, end = end, start
+            pair_cache[key] = (start, end, segment_distance)
+        start, end, segment_distance = pair_cache[key]
+        if first > second:
+            start, end = end, start
+        segments.append((start, end))
+        total_distance += segment_distance
+    return segments, total_distance
+
+
+def start_candidates(candidates: list[list[Point]], home: Point) -> list[int]:
+    count = len(candidates)
+    if count <= 200:
+        return list(range(count))
+
+    anchors = [
+        home,
+        (home[0] + RUN1_SHEET_WIDTH, home[1]),
+        (home[0], home[1] + RUN1_SHEET_HEIGHT),
+        (home[0] + RUN1_SHEET_WIDTH, home[1] + RUN1_SHEET_HEIGHT),
+    ]
+    selected = {
+        index
+        for index, _ in sorted(
+            enumerate(candidates),
+            key=lambda item: nearest_boundary_point(home, item[1])[1],
+        )[:16]
+    }
+    for anchor in anchors:
+        selected.add(
+            min(
+                range(count),
+                key=lambda index: nearest_boundary_point(anchor, candidates[index])[1],
+            )
+        )
+    return sorted(selected)
+
+
+def optimize_route(
+    points: list[Point], candidates: list[list[Point]], home: Point = (0.0, 0.0)
+) -> dict[str, Any]:
+    if not points:
+        return {
+            "route": [], "segments": [], "start_point": None, "end_point": None,
+            "origin_to_start": 0.0, "inter_piece_distance": 0.0,
+        }
+
+    distance_matrix = center_distance_matrix(points) if len(points) <= 1_500 else None
+    pair_cache: dict[tuple[int, int], tuple[Point, Point, float]] = {}
+    best: tuple[float, list[int], Point, float, list[tuple[Point, Point]], float] | None = None
+    for start in start_candidates(candidates, home):
+        route = two_opt(
+            nearest_neighbor(points, start, distance_matrix, home), points, distance_matrix, fast=True
+        )
+        start_point, origin_distance = nearest_boundary_point(home, candidates[route[0]])
+        segments, inter_piece_distance = route_boundary_segments(route, candidates, pair_cache)
+        total_distance = origin_distance + inter_piece_distance
+        if best is None or total_distance < best[0]:
+            best = (total_distance, route, start_point, origin_distance, segments, inter_piece_distance)
+
+    assert best is not None
+    _, route, start_point, origin_distance, segments, inter_piece_distance = best
+    return {
+        "route": route,
+        "segments": segments,
+        "start_point": start_point,
+        "end_point": segments[-1][1] if segments else start_point,
+        "origin_to_start": origin_distance,
+        "inter_piece_distance": inter_piece_distance,
+    }
+
+
+def write_toolpath_json(result: dict[str, Any]) -> None:
+    payload = {
+        "start_point": result["start_point"],
+        "end_point": result["end_point"],
+        "origin_to_start_mm": result["origin_to_start"],
+        "inter_piece_rapid_mm": result["inter_piece_distance"],
+        "total_rapid_mm": result["origin_to_start"] + result["inter_piece_distance"],
+        "cut_order": result["optimized_route"],
+        "rapid_segments": [],
+    }
+    if result["start_point"] is not None:
+        all_segments = [(result["home"], result["start_point"]), *result["optimized_segments"]]
+        payload["rapid_segments"] = [
+            [list(start), list(end)] for start, end in all_segments
+        ]
+    TOOLPATH_DIR.mkdir(parents=True, exist_ok=True)
+    output_path = TOOLPATH_DIR / f"{Path(result['name']).stem}.toolpath.json"
+    output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def draw_toolpath_markers(
+    axis: Any,
+    result: dict[str, Any],
+    bounds: tuple[float, float, float, float] | None = None,
+) -> None:
+    start = result["start_point"]
+    end = result["end_point"]
+    if start is None:
+        return
+
+    home = result["home"]
+    origin_segment = (home, start)
+    if bounds is None or segment_intersects_bounds(origin_segment, bounds):
+        axis.plot(
+            [home[0], start[0]], [home[1], start[1]], linestyle="--", color="tab:green",
+            linewidth=0.8, alpha=0.8, label="Gốc → Start",
+        )
+    for point, marker, color, label in (
+        (start, "*", "tab:green", "Start"),
+        (end, "s", "tab:red", "End"),
+    ):
+        if point is None:
+            continue
+        if bounds is not None:
+            min_x, max_x, min_y, max_y = bounds
+            if not (min_x <= point[0] <= max_x and min_y <= point[1] <= max_y):
+                continue
+        axis.scatter(
+            [point[0]], [point[1]], marker=marker, color=color,
+            s=220 if marker == "*" else 70, edgecolors="black", linewidths=0.7,
+            zorder=8, label=label,
+        )
+
+
+def add_direction_arrows(axis: Any, segments: list[tuple[Point, Point]], color: str) -> None:
+    if not segments:
+        return
+    import numpy as np
+
+    starts = np.asarray([segment[0] for segment in segments], dtype=float)
+    vectors = np.asarray([segment[1] for segment in segments], dtype=float) - starts
+    arrow_starts = starts + 0.55 * vectors
+    axis.quiver(
+        arrow_starts[:, 0], arrow_starts[:, 1], 0.4 * vectors[:, 0], 0.4 * vectors[:, 1],
+        angles="xy", scale_units="xy", scale=1, color=color, width=0.0012,
+        headwidth=4, headlength=5, zorder=5,
+    )
 
 
 def percent_reduction(original: float, optimized: float) -> str:
@@ -175,51 +416,92 @@ def percent_reduction(original: float, optimized: float) -> str:
     return f"{100.0 * (original - optimized) / original:.2f}%"
 
 
-def analyze_file(path: Path) -> dict[str, Any]:
-    placements, points, candidates = read_layout(path)
+def format_start_details(result: dict[str, Any]) -> tuple[str, str]:
+    start_point = result["start_point"]
+    if start_point is None:
+        return "-", "-"
+    return (
+        f"({start_point[0]:.2f}, {start_point[1]:.2f})",
+        f"{result['origin_to_start']:.2f}",
+    )
+
+
+def analyze_file(
+    path: Path,
+    circle_radii: dict[Any, Any],
+    home: Point = (0.0, 0.0),
+    export_json: bool = True,
+) -> dict[str, Any]:
+    placements, points, candidates = read_layout(path, circle_radii)
     original_route = list(range(len(points)))
-    nn_route = nearest_neighbor(points)
-    optimized_route = two_opt(nn_route, points)
+    nn_route = nearest_neighbor(points, home=home)
     original_segments, original_length = rapid_segments(original_route, candidates)
     nn_segments, nn_length = rapid_segments(nn_route, candidates)
-    optimized_segments, optimized_length = rapid_segments(optimized_route, candidates)
-    return {
+    optimized = optimize_route(points, candidates, home)
+    result = {
         "name": path.name,
         "placements": placements,
         "points": points,
         "boundary_candidates": candidates,
         "original_route": original_route,
         "nn_route": nn_route,
-        "optimized_route": optimized_route,
+        "optimized_route": optimized["route"],
         "original_segments": original_segments,
         "nn_segments": nn_segments,
-        "optimized_segments": optimized_segments,
+        "optimized_segments": optimized["segments"],
         "original_length": original_length,
         "nn_length": nn_length,
-        "optimized_length": optimized_length,
+        "optimized_length": optimized["inter_piece_distance"],
+        "start_point": optimized["start_point"],
+        "end_point": optimized["end_point"],
+        "origin_to_start": optimized["origin_to_start"],
+        "inter_piece_distance": optimized["inter_piece_distance"],
+        "circle_radii": circle_radii,
+        "home": home,
+        "source_path": str(path),
     }
+    if export_json:
+        write_toolpath_json(result)
+    return result
 
 
-def write_report(results: list[dict[str, Any]]) -> None:
+def display_path(path: str | Path) -> str:
+    resolved = Path(path).resolve()
+    try:
+        return resolved.relative_to(ROOT).as_posix()
+    except ValueError:
+        return str(resolved)
+
+
+def write_report(results: list[dict[str, Any]], plot_source: dict[str, Any] | None) -> None:
     rows = [
-        "| Tên file | Số mảnh | Quãng chạy không tải gốc (mm) | Sau Nearest Neighbor (mm) | Giảm NN (%) | Sau 2-opt (mm) | Giảm 2-opt (%) |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        "| Tên file | Số mảnh | Quãng chạy không tải gốc (mm) | Sau Nearest Neighbor (mm) | Giảm NN (%) | Sau 2-opt (mm) | Giảm 2-opt (%) | Điểm hạ dao đầu (x, y) | Home → Start (mm) |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for result in results:
         original = result["original_length"]
         nn_length = result["nn_length"]
         optimized = result["optimized_length"]
+        start_point, origin_distance = format_start_details(result)
         rows.append(
             f"| {result['name']} | {len(result['points'])} | {original:.2f} | "
             f"{nn_length:.2f} | {percent_reduction(original, nn_length)} | "
-            f"{optimized:.2f} | {percent_reduction(original, optimized)} |"
+            f"{optimized:.2f} | {percent_reduction(original, optimized)} | "
+            f"{start_point} | {origin_distance} |"
         )
     content = "# Toolpath travel-distance comparison\n\n"
     content += (
-        "Thứ tự mảnh được xác định bằng centroid (tâm với hình tròn); rapid distance được đo bằng "
-        "tổng các đoạn thẳng ngắn nhất giữa ứng viên trên biên của từng cặp mảnh liên tiếp. "
-        "Hình tròn lấy 12 điểm đều trên chu vi; C1 dùng bán kính 50 mm. Phần trăm giảm tính so với thứ tự gốc.\n\n"
+        "Thứ tự mảnh khởi tạo bằng centroid (tâm với hình tròn), sau đó chọn tuyến NN + 2-opt "
+        "có tổng khoảng cách biên nhỏ nhất, bao gồm chặng từ home tới điểm hạ dao đầu tiên. "
+        "Cột Sau 2-opt chỉ tính rapid giữa các mảnh; chặng từ home được báo riêng. "
+        "Hình tròn lấy 12 điểm đều trên chu vi; bán kính lấy từ file input. "
+        "Phần trăm giảm tính so với thứ tự gốc.\n\n"
     )
+    if plot_source is not None:
+        content += (
+            f"Ảnh `docs/toolpath_run1_comparison.png` dùng layout "
+            f"`{display_path(plot_source['source_path'])}` với {len(plot_source['points'])} mảnh.\n\n"
+        )
     REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
     REPORT_PATH.write_text(content + "\n".join(rows) + "\n", encoding="utf-8")
 
@@ -253,7 +535,7 @@ def plot_comparison(result: dict[str, Any]) -> None:
                 axis.add_patch(
                     Circle(
                         placement["center"],
-                        circle_radius(placement),
+                        circle_radius(placement, result["circle_radii"]),
                         fill=False,
                         edgecolor="0.2",
                         linewidth=1.5,
@@ -280,6 +562,11 @@ def plot_comparison(result: dict[str, Any]) -> None:
                 label="Điểm vào/ra dao" if not pierce_points_labeled else None,
             )
             pierce_points_labeled = True
+        add_direction_arrows(
+            axis, segments, "tab:blue" if title.startswith("Original") else "tab:orange"
+        )
+        if not title.startswith("Original"):
+            draw_toolpath_markers(axis, result)
         axis.set_title(title)
         axis.set_xlabel("X (mm)")
         axis.set_ylabel("Y (mm)")
@@ -294,7 +581,9 @@ def plot_comparison(result: dict[str, Any]) -> None:
 
 
 def placement_intersects_bounds(
-    placement: dict[str, Any], bounds: tuple[float, float, float, float]
+    placement: dict[str, Any],
+    bounds: tuple[float, float, float, float],
+    circle_radii: dict[Any, Any],
 ) -> bool:
     min_x, max_x, min_y, max_y = bounds
     if "vertices" in placement:
@@ -303,7 +592,7 @@ def placement_intersects_bounds(
         piece_bounds = (min(xs), max(xs), min(ys), max(ys))
     else:
         center_x, center_y = placement["center"]
-        radius = circle_radius(placement)
+        radius = circle_radius(placement, circle_radii)
         piece_bounds = (
             center_x - radius,
             center_x + radius,
@@ -361,7 +650,9 @@ def plot_run1_comparison(result: dict[str, Any]) -> None:
         )
         boundary_labeled = False
         for placement in result["placements"]:
-            if not placement_intersects_bounds(placement, bounds):
+            if not placement_intersects_bounds(
+                placement, bounds, result["circle_radii"]
+            ):
                 continue
             if "vertices" in placement:
                 axis.add_patch(
@@ -378,7 +669,7 @@ def plot_run1_comparison(result: dict[str, Any]) -> None:
                 axis.add_patch(
                     Circle(
                         placement["center"],
-                        circle_radius(placement),
+                        circle_radius(placement, result["circle_radii"]),
                         fill=False,
                         edgecolor="0.2",
                         linewidth=1.2,
@@ -389,6 +680,7 @@ def plot_run1_comparison(result: dict[str, Any]) -> None:
 
         rapid_labeled = False
         pierce_labeled = False
+        visible_segments: list[tuple[Point, Point]] = []
         color = "tab:blue" if title.startswith("Thứ tự gốc") else "tab:orange"
         for segment in segments:
             if not segment_intersects_bounds(segment, bounds):
@@ -402,6 +694,7 @@ def plot_run1_comparison(result: dict[str, Any]) -> None:
                 linewidth=0.8,
                 label="Di chuyển không tải (nét đứt)" if not rapid_labeled else None,
             )
+            visible_segments.append(segment)
             rapid_labeled = True
             axis.scatter(
                 [start[0], end[0]],
@@ -413,6 +706,9 @@ def plot_run1_comparison(result: dict[str, Any]) -> None:
             )
             pierce_labeled = True
 
+        add_direction_arrows(axis, visible_segments, color)
+        if title.startswith("NN + 2-opt"):
+            draw_toolpath_markers(axis, result, bounds)
         axis.set_xlim(min_x, max_x)
         axis.set_ylim(min_y, max_y)
         axis.set_aspect("equal", adjustable="box")
@@ -422,10 +718,42 @@ def plot_run1_comparison(result: dict[str, Any]) -> None:
         axis.grid(True, alpha=0.2)
         axis.legend(loc="best", fontsize="small")
 
-    figure.suptitle("run-1.json: đường dao trên tấm vải 6000 × 1500 mm")
+    figure.suptitle(
+        f"{display_path(result['source_path'])} ({len(result['points'])} mảnh): "
+        "đường dao trên tấm vải 6000 × 1500 mm"
+    )
     RUN1_PLOT_PATH.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(RUN1_PLOT_PATH, dpi=180)
     plt.close(figure)
+
+
+def read_circle_radii(path: Path) -> dict[Any, float]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected a top-level JSON object")
+    pieces = data.get("pieces")
+    if not isinstance(pieces, list):
+        raise ValueError(f"{path}: expected a top-level 'pieces' array")
+
+    radii = {}
+    for piece in pieces:
+        if not isinstance(piece, dict) or "id" not in piece or "radius" not in piece:
+            continue
+        try:
+            radius = float(piece["radius"])
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"{path}: piece {piece['id']!r} has an invalid radius") from error
+        if not math.isfinite(radius) or radius <= 0:
+            raise ValueError(f"{path}: piece {piece['id']!r} has an invalid radius")
+        radii[piece["id"]] = radius
+    return radii
+
+
+def parse_home(value: str) -> Point:
+    coordinates = value.split(",")
+    if len(coordinates) != 2:
+        raise ValueError("home must be two comma-separated coordinates: x,y")
+    return finite_point(float(coordinates[0]), float(coordinates[1]))
 
 
 def main() -> None:
@@ -434,8 +762,21 @@ def main() -> None:
         "input_dir",
         nargs="?",
         type=Path,
-        default=DEFAULT_INPUT,
-        help=f"directory containing placement JSON files (default: {DEFAULT_INPUT})",
+        default=None,
+        help=f"directory containing placement JSON files (default: {DEFAULT_LAYOUT_DIR})",
+    )
+    parser.add_argument(
+        "--input",
+        type=Path,
+        default=DEFAULT_DEFINITION_INPUT,
+        help=f"piece definitions JSON (default: {DEFAULT_DEFINITION_INPUT})",
+    )
+    parser.add_argument(
+        "--home",
+        type=parse_home,
+        default=(0.0, 0.0),
+        metavar="X,Y",
+        help="CNC machine home coordinates (default: 0,0)",
     )
     parser.add_argument(
         "--run1-source",
@@ -443,59 +784,95 @@ def main() -> None:
         help="optional run-1 JSON to use for the comparison image",
     )
     args = parser.parse_args()
-    if not args.input_dir.is_dir():
-        parser.error(f"input directory does not exist: {args.input_dir}")
+    layout_dir = args.input_dir or DEFAULT_LAYOUT_DIR
+    if not layout_dir.is_dir():
+        parser.error(f"input directory does not exist: {layout_dir}")
+    if not args.input.is_file():
+        parser.error(f"piece-definition input does not exist: {args.input}")
+    try:
+        circle_radii = read_circle_radii(args.input)
+    except (OSError, json.JSONDecodeError, TypeError, ValueError) as error:
+        parser.error(str(error))
 
-    layout_files = sorted(args.input_dir.glob("*.json"))
+    layout_files = sorted(layout_dir.glob("*.json"))
     if not layout_files:
-        parser.error(f"no .json files found in {args.input_dir}")
+        parser.error(f"no .json files found in {layout_dir}")
 
-    results = [analyze_file(path) for path in layout_files]
-    write_report(results)
+    try:
+        results = [analyze_file(path, circle_radii, args.home) for path in layout_files]
+    except (OSError, json.JSONDecodeError, ValueError) as error:
+        parser.error(str(error))
     plot_source = next((result for result in results if result["name"] == "run-4.json"), None)
     if plot_source is not None:
         plot_comparison(plot_source)
     else:
         print("Warning: run-4.json not found; comparison plot was not generated.")
     run1_source_path = args.run1_source
-    run1_plot_source = next((result for result in results if result["name"] == "run-1.json"), None)
     if run1_source_path is not None:
         if not run1_source_path.is_file():
             parser.error(f"run-1 source does not exist: {run1_source_path}")
-        run1_plot_source = analyze_file(run1_source_path)
-    elif args.input_dir.resolve() == DEFAULT_INPUT.resolve():
-        contest_layouts = sorted(
-            (ROOT / "results").glob("contest_input-*.csv.layouts/run-1.json")
-        )
-        if len(contest_layouts) != 1:
-            parser.error(
-                "expected exactly one contest_input run-1 layout; pass --run1-source to select one"
+        try:
+            run1_plot_source = analyze_file(
+                run1_source_path, circle_radii, args.home, export_json=False
             )
-        run1_source_path = contest_layouts[0]
-        run1_plot_source = analyze_file(run1_source_path)
-    elif run1_plot_source is not None:
-        run1_source_path = args.input_dir / "run-1.json"
+        except (OSError, json.JSONDecodeError, ValueError) as error:
+            parser.error(str(error))
+    else:
+        if args.input_dir is None:
+            contest_layouts = list(
+                (ROOT / "results").glob("contest_input-*.csv.layouts/run-1.json")
+            )
+            run1_source_path = (
+                max(contest_layouts, key=lambda path: path.stat().st_mtime)
+                if contest_layouts
+                else layout_dir / "run-1.json"
+            )
+        else:
+            run1_source_path = layout_dir / "run-1.json"
+        if run1_source_path.is_file():
+            try:
+                run1_plot_source = analyze_file(
+                    run1_source_path, circle_radii, args.home, export_json=False
+                )
+            except (OSError, json.JSONDecodeError, ValueError) as error:
+                parser.error(str(error))
+        else:
+            run1_plot_source = None
     if run1_plot_source is not None:
         plot_run1_comparison(run1_plot_source)
     else:
         print("Warning: run-1.json not found; run-1 comparison plot was not generated.")
+    table_results = results.copy()
+    if run1_plot_source is not None and all(
+        Path(result["source_path"]).resolve() != Path(run1_plot_source["source_path"]).resolve()
+        for result in results
+    ):
+        plot_table_row = run1_plot_source.copy()
+        plot_table_row["name"] = display_path(plot_table_row["source_path"])
+        table_results.append(plot_table_row)
+    write_report(table_results, run1_plot_source)
 
-    print("| File | Pieces | Original (mm) | Nearest Neighbor (mm) | NN reduction | 2-opt (mm) | 2-opt reduction |")
-    print("|---|---:|---:|---:|---:|---:|---:|")
-    for result in results:
+    print("| File | Pieces | Original (mm) | Nearest Neighbor (mm) | NN reduction | Inter-piece 2-opt (mm) | 2-opt reduction | Start point (x, y) | Home -> start (mm) |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for result in table_results:
         original = result["original_length"]
         nn_length = result["nn_length"]
         optimized = result["optimized_length"]
+        start_point, origin_distance = format_start_details(result)
         print(
             f"| {result['name']} | {len(result['points'])} | {original:.2f} | "
             f"{nn_length:.2f} | {percent_reduction(original, nn_length)} | "
-            f"{optimized:.2f} | {percent_reduction(original, optimized)} |"
+            f"{optimized:.2f} | {percent_reduction(original, optimized)} | "
+            f"{start_point} | {origin_distance} |"
         )
     print(f"\nMarkdown: {REPORT_PATH.relative_to(ROOT)}")
     if plot_source is not None:
         print(f"Plot: {PLOT_PATH.relative_to(ROOT)}")
     if run1_plot_source is not None:
-        print(f"Run-1 plot input: {run1_source_path}")
+        print(
+            f"Run-1 plot input: {display_path(run1_source_path)} "
+            f"({len(run1_plot_source['points'])} pieces)"
+        )
         print(f"Run-1 plot: {RUN1_PLOT_PATH.relative_to(ROOT)}")
 
 

@@ -1,3 +1,5 @@
+import type { DefectRect } from "./layout.js";
+
 export const CONTEST_MAX_WALL_TIME_MS = 120_000;
 
 export type RunStatus =
@@ -127,6 +129,9 @@ export interface BenchJobRequest {
   seed: number;
   runLabel?: string;
   saveLayouts?: boolean;
+  allowed_angles?: number[];
+  defects?: DefectRect[];
+  toolpath?: { enabled: boolean; home?: [number, number] };
 }
 
 export interface BenchJobSnapshot {
@@ -141,6 +146,8 @@ export interface BenchJobSnapshot {
   logs: string[];
   exitCode: number | null;
   error: string | null;
+  toolpathOutputPath?: string;
+  toolpathLayoutId?: string;
 }
 
 export interface InputFileDescriptor {

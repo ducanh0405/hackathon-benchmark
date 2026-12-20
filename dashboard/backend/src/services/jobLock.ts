@@ -6,6 +6,7 @@ import { StringDecoder } from "node:string_decoder";
 import type { BenchJobRequest, BenchJobSnapshot } from "@gltech/shared";
 import type { AppPaths } from "../config/paths.js";
 import { buildBenchArgs, getRequestInputPaths } from "../config/runPresets.js";
+import { runOptionalToolpath } from "./toolpath.js";
 import type { CsvStore } from "./csvStore.js";
 
 export type JobEvent =
@@ -70,7 +71,12 @@ export class JobLockService {
     }
   }
 
-  startBenchJob(req: BenchJobRequest): BenchJobSnapshot {
+  startBenchJob(
+    req: BenchJobRequest,
+    onFinished?: () => Promise<void> | void,
+    cliInputPaths?: string[],
+    onToolpath?: (snapshot: BenchJobSnapshot) => Promise<{ outputPath: string; layoutId: string } | null>,
+  ): BenchJobSnapshot {
     if (this.activeJobId !== null) {
       throw new Error(`Another benchmark job is already running (${this.activeJobId})`);
     }
@@ -96,10 +102,14 @@ export class JobLockService {
       inputPaths.length > 1
         ? safeLabel || `batch-${inputPaths.length}sets`
         : safeInputBase || "bench";
-    const csvName = `${basePart}-${stamp}.csv`;
+    const collisionSuffix = cliInputPaths ? `-${crypto.randomUUID()}` : "";
+    const csvName = `${basePart}-${stamp}${collisionSuffix}.csv`;
     const outputCsv = path.join(this.paths.resultsDir, csvName);
     const layoutsDir = `${outputCsv}.layouts`;
-    const args = buildBenchArgs(req, outputCsv);
+    const cliRequest = cliInputPaths
+      ? { ...req, inputPath: cliInputPaths[0], inputPaths: cliInputPaths }
+      : req;
+    const args = buildBenchArgs(cliRequest, outputCsv);
 
     const snapshot: BenchJobSnapshot = {
       jobId,
@@ -127,6 +137,16 @@ export class JobLockService {
       windowsHide: true,
     });
     this.activeChild = child;
+    let cleanupPromise: Promise<void> | undefined;
+    const cleanup = () => {
+      cleanupPromise ??= Promise.resolve()
+        .then(() => onFinished?.())
+        .then(() => undefined)
+        .catch(() => {
+          // Temporary input cleanup must not change the benchmark result.
+        });
+      return cleanupPromise;
+    };
 
     const pushLine = (rawLine: string) => {
       const line = rawLine.trimEnd();
@@ -189,6 +209,7 @@ export class JobLockService {
       snapshot.finishedAt = new Date().toISOString();
       this.activeChild = null;
       this.activeJobId = null;
+      void cleanup();
       emitter.emit("event", { type: "status", job: snapshot } satisfies JobEvent);
       this.emitters.delete(jobId);
     });
@@ -197,9 +218,8 @@ export class JobLockService {
       stdoutStream.flush();
       stderrStream.flush();
       snapshot.exitCode = code;
-      snapshot.finishedAt = new Date().toISOString();
       this.activeChild = null;
-      this.activeJobId = null;
+      await cleanup();
 
       this.csvStore.invalidate();
       try {
@@ -210,6 +230,25 @@ export class JobLockService {
         snapshot.sourceId = found?.id ?? null;
       } catch {
         // Ignore refresh error here; UI can still refresh manually.
+      }
+
+      const solverCompleted = snapshot.status === "running" &&
+        (code === 0 || (code === 1 && snapshot.sourceId !== null));
+      if (solverCompleted && onToolpath) {
+        try {
+          const saved = await runOptionalToolpath(req.toolpath?.enabled, () => onToolpath(snapshot));
+          if (req.toolpath?.enabled === true) {
+            if (saved) {
+              snapshot.toolpathOutputPath = saved.outputPath;
+              snapshot.toolpathLayoutId = saved.layoutId;
+              pushLine(`CNC toolpath saved: ${saved.outputPath}`);
+            } else {
+              pushLine("CNC toolpath was enabled, but no completed layout was available to optimize.");
+            }
+          }
+        } catch (error) {
+          pushLine(`CNC toolpath optimization failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
       }
 
       if (snapshot.status === "running") {
@@ -224,7 +263,8 @@ export class JobLockService {
           snapshot.error = `Benchmark exited with code ${code}`;
         }
       }
-
+      snapshot.finishedAt = new Date().toISOString();
+      this.activeJobId = null;
       emitter.emit("event", { type: "status", job: snapshot } satisfies JobEvent);
       this.emitters.delete(jobId);
     });

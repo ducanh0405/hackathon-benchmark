@@ -10,7 +10,13 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { BenchmarkRow, InspectedLayout, NormalizedPiece } from "@gltech/shared";
+import type {
+  BenchmarkRow,
+  DefectRect,
+  InspectedLayout,
+  NormalizedPiece,
+  ToolpathResult,
+} from "@gltech/shared";
 import { api } from "../../api/client.js";
 import { formatInt, formatNumber, Panel, StatusPill } from "../../components/ui/Primitives.js";
 import { fmt, type Dictionary } from "../../i18n/index.js";
@@ -28,6 +34,29 @@ interface InspectorViewProps {
   onClearCompare: () => void;
   onGoToRunner: () => void;
   darkMode: boolean;
+  toolpathOpenRequest?: { requestId: number; outputPath: string; home: [number, number] } | null;
+  onToolpathOpenHandled?: (requestId: number) => void;
+}
+
+function inputDefects(inputText: string, sheetL: number, sheetW: number): DefectRect[] {
+  const parsed: unknown = JSON.parse(inputText);
+  if (typeof parsed !== "object" || parsed === null || !("defects" in parsed)) return [];
+  const source = (parsed as { defects?: unknown }).defects;
+  if (!Array.isArray(source)) return [];
+
+  return source.flatMap((item): DefectRect[] => {
+    if (typeof item !== "object" || item === null) return [];
+    const { x, y, w, h } = item as Record<string, unknown>;
+    if (![x, y, w, h].every((value) => typeof value === "number" && Number.isFinite(value))) return [];
+    if ((w as number) <= 0 || (h as number) <= 0) return [];
+    const left = Math.max(0, Math.min(sheetL, x as number));
+    const bottom = Math.max(0, Math.min(sheetW, y as number));
+    const right = Math.max(0, Math.min(sheetL, (x as number) + (w as number)));
+    const top = Math.max(0, Math.min(sheetW, (y as number) + (h as number)));
+    return right > left && top > bottom
+      ? [{ x: left, y: bottom, w: right - left, h: top - bottom }]
+      : [];
+  });
 }
 
 export function InspectorView({
@@ -40,6 +69,8 @@ export function InspectorView({
   onClearCompare,
   onGoToRunner,
   darkMode,
+  toolpathOpenRequest = null,
+  onToolpathOpenHandled,
 }: InspectorViewProps) {
   const [layoutA, setLayoutA] = useState<InspectedLayout | null>(null);
   const [layoutB, setLayoutB] = useState<InspectedLayout | null>(null);
@@ -55,6 +86,14 @@ export function InspectorView({
   const [viewport, setViewport] = useState<SheetViewport | null>(null);
   const [compareViewport, setCompareViewport] = useState<SheetViewport | null>(null);
   const [adHocMode, setAdHocMode] = useState(false);
+  const [defects, setDefects] = useState<DefectRect[]>([]);
+  const [drawDefects, setDrawDefects] = useState(false);
+  const [toolpathResult, setToolpathResult] = useState<ToolpathResult | null>(null);
+  const [toolpathMode, setToolpathMode] = useState<"off" | "original" | "nearestNeighbor" | "twoOpt">("off");
+  const [toolpathLoading, setToolpathLoading] = useState(false);
+  const toolpathRequestRef = useRef(0);
+  const inspectRequestRef = useRef(0);
+  const handledToolpathOpenRequestRef = useRef(0);
 
   const [uploadOpen, setUploadOpen] = useState(false);
   const [inputText, setInputText] = useState("");
@@ -111,18 +150,34 @@ export function InspectorView({
   }, [adHocMode, activeLayoutId, availableLayoutRows, groupedByInput, inputNames, onSelectLayoutId]);
 
   useEffect(() => {
+    if (!adHocMode) inspectRequestRef.current += 1;
     if (adHocMode) return;
+    toolpathRequestRef.current += 1;
+    setToolpathLoading(false);
     if (!activeLayoutId) {
+      setLoading(false);
       setLayoutA(null);
+      setToolpathResult(null);
+      setToolpathMode("off");
+      setDefects([]);
+      setDrawDefects(false);
       return;
     }
     let cancelled = false;
     setLoading(true);
     setError(null);
+    setToolpathResult(null);
+    setToolpathMode("off");
+    setDefects([]);
+    setDrawDefects(false);
     api
       .getLayout(activeLayoutId)
       .then((res) => {
         if (!cancelled) {
+          toolpathRequestRef.current += 1;
+          setToolpathLoading(false);
+          setToolpathResult(null);
+          setToolpathMode("off");
           setLayoutA(res);
           setSelectedPiece(null);
           setHiddenSets(new Set());
@@ -140,6 +195,38 @@ export function InspectorView({
       cancelled = true;
     };
   }, [activeLayoutId, adHocMode]);
+
+  useEffect(() => {
+    if (
+      !toolpathOpenRequest ||
+      toolpathOpenRequest.requestId === handledToolpathOpenRequestRef.current ||
+      loading ||
+      !layoutA ||
+      layoutA.id !== activeLayoutId
+    ) return;
+    handledToolpathOpenRequestRef.current = toolpathOpenRequest.requestId;
+    onToolpathOpenHandled?.(toolpathOpenRequest.requestId);
+    const filename = toolpathOpenRequest.outputPath.split(/[\\/]/).pop();
+    if (!filename) {
+      setError("Saved toolpath filename is invalid.");
+      return;
+    }
+    const requestId = ++toolpathRequestRef.current;
+    setToolpathLoading(true);
+    setError(null);
+    api.getSavedToolpath(filename)
+      .then((result) => {
+        if (toolpathRequestRef.current !== requestId) return;
+        setToolpathResult({ ...result, home: toolpathOpenRequest.home });
+        setToolpathMode("twoOpt");
+      })
+      .catch((err) => {
+        if (toolpathRequestRef.current === requestId) setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (toolpathRequestRef.current === requestId) setToolpathLoading(false);
+      });
+  }, [toolpathOpenRequest, loading, layoutA, activeLayoutId, onToolpathOpenHandled]);
 
   useEffect(() => {
     if (!compareLayoutId) {
@@ -199,7 +286,50 @@ export function InspectorView({
     link.click();
   };
 
+  const selectToolpath = async (mode: "off" | "original" | "nearestNeighbor" | "twoOpt") => {
+    if (mode === "off") {
+      toolpathRequestRef.current += 1;
+      setToolpathLoading(false);
+      setToolpathMode("off");
+      return;
+    }
+    if (toolpathResult) {
+      setToolpathMode(mode);
+      return;
+    }
+    const layout = layoutA;
+    const source = layout?.toolpathSource;
+    if (!layout || !source) {
+      setError("CNC toolpath source is unavailable for this layout.");
+      return;
+    }
+    const requestId = ++toolpathRequestRef.current;
+    setToolpathLoading(true);
+    setError(null);
+    try {
+      const result = await api.optimizeToolpath({
+        inputJson: source.inputJson,
+        solutionJson: source.solutionJson,
+        format: layout.format,
+        home: [0, 0],
+      });
+      if (toolpathRequestRef.current === requestId) {
+        setToolpathResult(result);
+        setToolpathMode(mode);
+      }
+    } catch (err) {
+      if (toolpathRequestRef.current === requestId) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (toolpathRequestRef.current === requestId) setToolpathLoading(false);
+    }
+  };
+
   const handleInspectUpload = async () => {
+    const requestId = ++inspectRequestRef.current;
+    toolpathRequestRef.current += 1;
+    setToolpathLoading(false);
     try {
       setLoading(true);
       setError(null);
@@ -208,19 +338,26 @@ export function InspectorView({
         solutionJson: solutionText,
         label: "Uploaded JSON",
       });
-      setLayoutA(inspected);
-      setAdHocMode(true);
-      onSelectCompareLayoutId(null);
-      setSelectedPiece(null);
-      setHiddenSets(new Set());
-      setViewport(null);
-      setCompareViewport(null);
-      setShowGapOverlay(inspected.violationCount > 0);
-      setUploadOpen(false);
+      if (inspectRequestRef.current === requestId) {
+        setDefects(inputDefects(inputText, inspected.sheetL, inspected.sheetW));
+        setLayoutA(inspected);
+        setToolpathResult(null);
+        setToolpathMode("off");
+        setAdHocMode(true);
+        onSelectCompareLayoutId(null);
+        setSelectedPiece(null);
+        setHiddenSets(new Set());
+        setViewport(null);
+        setCompareViewport(null);
+        setShowGapOverlay(inspected.violationCount > 0);
+        setUploadOpen(false);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (inspectRequestRef.current === requestId) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setLoading(false);
+      if (inspectRequestRef.current === requestId) setLoading(false);
     }
   };
 
@@ -502,7 +639,21 @@ export function InspectorView({
               />
             </div>
           </div>
-          <div className="mt-3 flex justify-end">
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setDrawDefects((enabled) => !enabled)}
+                disabled={!layoutA || !adHocMode}
+                aria-pressed={drawDefects}
+                className={`rounded border px-2.5 py-1.5 text-xs disabled:opacity-50 ${drawDefects ? "border-[var(--primary)] bg-[var(--primary-soft)] text-[var(--primary)]" : "border-[var(--border)] hover:bg-[var(--surface-muted)]"}`}
+              >
+                {drawDefects ? "Stop drawing defects" : "Draw defects on canvas"}
+              </button>
+              <p className="text-xs text-[var(--fg-muted)]">
+                Drag on the sheet to add a local defect rectangle. Defects are visual annotations only.
+              </p>
+            </div>
             <button
               type="button"
               onClick={handleInspectUpload}
@@ -519,6 +670,79 @@ export function InspectorView({
         <div className="rounded border border-[var(--danger)] bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]">
           {error}
         </div>
+      )}
+
+      {layoutA && (
+        <Panel className="space-y-2 px-3 py-2.5">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="font-semibold text-[var(--fg-muted)]">CNC rapid moves</span>
+            {([
+              ["off", "Off"],
+              ["original", "Original"],
+              ["nearestNeighbor", "NN"],
+              ["twoOpt", "NN + 2-opt"],
+            ] as const).map(([mode, label]) => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => void selectToolpath(mode)}
+                disabled={(toolpathLoading && mode !== "off") || (mode !== "off" && !layoutA.toolpathSource)}
+                aria-pressed={toolpathMode === mode}
+                className={`rounded border px-2.5 py-1.5 disabled:opacity-50 ${toolpathMode === mode ? "border-[var(--primary)] bg-[var(--primary-soft)] text-[var(--primary)]" : "border-[var(--border)] hover:bg-[var(--surface-muted)]"}`}
+              >
+                {toolpathLoading && mode !== "off" ? "Optimizing…" : label}
+              </button>
+            ))}
+          </div>
+          {toolpathResult && (
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[420px] text-left text-xs font-mono-num">
+                <thead className="text-[var(--fg-muted)]">
+                  <tr>
+                    <th className="py-1 pr-3 font-medium">Gốc (mm)</th>
+                    <th className="py-1 pr-3 font-medium">NN (mm, %)</th>
+                    <th className="py-1 font-medium">2-opt (mm, %)</th>
+                    <th className="py-1 pr-3 font-medium">Home → Start (mm)</th>
+                    <th className="py-1 font-medium">Start (x, y)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td className="pr-3">{formatNumber(toolpathResult.original.total_rapid_mm, 2)}</td>
+                    <td className="pr-3">
+                      {formatNumber(toolpathResult.nearestNeighbor.total_rapid_mm, 2)} ({toolpathResult.nearestNeighbor.reduction_pct}%)
+                    </td>
+                    <td>
+                      {formatNumber(toolpathResult.twoOpt.total_rapid_mm, 2)} ({toolpathResult.twoOpt.reduction_pct}%)
+                    </td>
+                    <td className="pr-3">{formatNumber(toolpathResult.twoOpt.origin_to_start_mm, 2)}</td>
+                    <td>{toolpathResult.twoOpt.start_point ? `(${formatNumber(toolpathResult.twoOpt.start_point.x, 2)}, ${formatNumber(toolpathResult.twoOpt.start_point.y, 2)})` : "—"}</td>
+                  </tr>
+                </tbody>
+              </table>
+              {toolpathResult.outputPath && (
+                <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                  <span className="break-all font-mono-num text-[var(--fg-muted)]">{toolpathResult.outputPath}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const blob = new Blob([JSON.stringify(toolpathResult, null, 2)], { type: "application/json" });
+                      const url = URL.createObjectURL(blob);
+                      const link = document.createElement("a");
+                      link.href = url;
+                      link.download = toolpathResult.outputPath?.split(/[\\/]/).pop() ?? "toolpath.json";
+                      link.click();
+                      URL.revokeObjectURL(url);
+                    }}
+                    className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2 py-1 font-medium hover:bg-[var(--surface-muted)]"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" /> Download JSON
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </Panel>
       )}
 
       {/* Main Split: Canvas / Sidebar */}
@@ -541,6 +765,11 @@ export function InspectorView({
               ) : layoutA ? (
                 <NestingCanvas
                   layout={layoutA}
+                  defects={adHocMode ? defects : []}
+                  drawDefects={drawDefects && adHocMode}
+                  onAddDefect={(defect) => {
+                    if (adHocMode) setDefects((current) => [...current, defect]);
+                  }}
                   colorMode={colorMode}
                   showGrid={showGrid}
                   showGapOverlay={showGapOverlay}
@@ -551,6 +780,15 @@ export function InspectorView({
                   onViewportChange={setViewport}
                   canvasRefOut={canvasRef}
                   darkMode={darkMode}
+                  toolpathRoute={
+                    toolpathMode === "original"
+                      ? toolpathResult?.original
+                      : toolpathMode === "nearestNeighbor"
+                        ? toolpathResult?.nearestNeighbor
+                      : toolpathMode === "twoOpt"
+                        ? toolpathResult?.twoOpt
+                        : null
+                  }
                 />
               ) : (
                 <div className="flex h-full flex-col items-center justify-center gap-3 px-4 text-center text-xs text-[var(--fg-subtle)]">

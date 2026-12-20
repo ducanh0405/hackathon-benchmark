@@ -4,6 +4,7 @@ import { checkerFunctions } from "./checker.fn.js";
 import { layoutFunctions } from "./layouts.fn.js";
 import { sourceFunctions } from "./sources.fn.js";
 import { systemFunctions } from "./system.fn.js";
+import { toolpathFunctions } from "./toolpath.fn.js";
 import {
   HttpError,
   toCapabilityDescriptor,
@@ -16,6 +17,7 @@ export const FUNCTION_REGISTRY: ServerFunctionSpec[] = [
   ...layoutFunctions,
   ...benchmarkFunctions,
   ...checkerFunctions,
+  ...toolpathFunctions,
   ...systemFunctions,
 ];
 

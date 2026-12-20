@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { buildBenchArgs, CONTEST_MAX_WALL_TIME_MS, RUN_PRESETS } from "../config/runPresets.js";
+import {
+  buildBenchArgs,
+  CONTEST_MAX_WALL_TIME_MS,
+  RUN_PRESETS,
+  validateBenchRequest,
+} from "../config/runPresets.js";
 
 describe("runPresets", () => {
   it("provides standard presets including smoke and contest budgets", () => {
@@ -110,5 +115,30 @@ describe("runPresets", () => {
         "results/bad3.csv",
       ),
     ).toThrow(/solver/);
+  });
+
+  it("validates generic constraints and rejects them for contest requests", () => {
+    const request = {
+      inputPath: "examples/contest_input.json",
+      solvers: ["shelf"],
+      profile: "generic" as const,
+      timeLimitMs: 3000,
+      safetyOverheadMs: 200,
+      seed: 42,
+      allowed_angles: [0, 180],
+      defects: [{ x: 1, y: 2, w: 3, h: 4 }],
+    };
+    expect(validateBenchRequest(request)).toBeNull();
+    expect(buildBenchArgs(request, "results/generic.csv").slice(0, 3)).toEqual([
+      "bench",
+      "--profile",
+      "generic",
+    ]);
+    expect(validateBenchRequest({ ...request, allowed_angles: [] })).toMatch(/non-empty/);
+    expect(validateBenchRequest({ ...request, allowed_angles: [Number.NaN] })).toMatch(/finite/);
+    expect(validateBenchRequest({ ...request, defects: [{ x: -1, y: 0, w: 1, h: 1 }] })).toMatch(
+      /defect/,
+    );
+    expect(validateBenchRequest({ ...request, profile: "contest" })).toMatch(/generic profile/);
   });
 });

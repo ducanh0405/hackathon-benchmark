@@ -18,7 +18,10 @@ import { fmt, type Dictionary } from "../../i18n/index.js";
 interface RunnerViewProps {
   t: Dictionary;
   onOpenResults: (sourceId: string | null) => void;
-  onOpenInspector: (sourceId: string | null) => void;
+  onOpenInspector: (
+    sourceId: string | null,
+    toolpath?: { layoutId?: string; outputPath: string; home: [number, number] },
+  ) => void;
   onJobCompleted?: () => void;
   onRunningChange?: (running: boolean) => void;
 }
@@ -46,6 +49,12 @@ export function RunnerView({
   const [selectedFiles, setSelectedFiles] = useState<SelectedFileInfo[]>([]);
   const [selectedSolvers, setSelectedSolvers] = useState<string[]>([]);
   const [selectedPreset, setSelectedPreset] = useState<RunPreset | null>(null);
+  const [selectedProfile, setSelectedProfile] = useState<"contest" | "generic">("contest");
+  const [lockAngles, setLockAngles] = useState(false);
+  const [defectText, setDefectText] = useState("");
+  const [toolpathEnabled, setToolpathEnabled] = useState(false);
+  const [homeX, setHomeX] = useState("0");
+  const [homeY, setHomeY] = useState("0");
 
   const [dragOver, setDragOver] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -133,11 +142,10 @@ export function RunnerView({
         setSolvers(solRes.solvers);
         setSelectedSolvers([...solRes.solvers]);
 
+        setPresets(preRes.presets);
         const contestPresets = preRes.presets.filter((p) => p.profile === "contest");
-        const activePresets = contestPresets.length > 0 ? contestPresets : preRes.presets;
-        setPresets(activePresets);
-        if (activePresets.length > 0) {
-          setSelectedPreset(activePresets[0]);
+        if (contestPresets.length > 0) {
+          setSelectedPreset(contestPresets[0]);
         }
 
         if (healthRes.resultsDir) {
@@ -251,19 +259,30 @@ export function RunnerView({
     setLogOpen(true);
     try {
       const inputPaths = selectedFiles.map((f) => f.inputPath);
+      const defects = defectText
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => {
+          const [x, y, w, h] = line.split(/[\s,]+/);
+          return { x: Number(x), y: Number(y), w: Number(w), h: Number(h) };
+        });
       const { job: started } = await api.startBench({
         inputPath: inputPaths[0],
         inputPaths,
-        profile: selectedPreset.profile,
+        profile: selectedProfile,
         solvers: selectedSolvers,
         timeLimitMs: selectedPreset.timeLimitMs,
         safetyOverheadMs: selectedPreset.safetyOverheadMs,
         seed: selectedPreset.seed,
+        toolpath: { enabled: toolpathEnabled, home: [Number(homeX), Number(homeY)] },
         runLabel:
           selectedFiles.length === 1
             ? selectedFiles[0].name.replace(/\.json$/i, "")
             : `batch-${selectedFiles.length}sets`,
         saveLayouts: selectedPreset.saveLayouts,
+        ...(selectedProfile === "generic" && lockAngles ? { allowed_angles: [0, 180] } : {}),
+        ...(selectedProfile === "generic" && defects.length > 0 ? { defects } : {}),
       });
       setJob(started);
       attachJobStream(started.jobId);
@@ -461,11 +480,34 @@ export function RunnerView({
           })}
         </div>
 
-        {presets.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border)] pt-3 text-xs">
+          <span className="font-medium text-[var(--fg-muted)]">{t.runner.profileLabel}</span>
+          {(["contest", "generic"] as const).map((profile) => (
+            <button
+              key={profile}
+              type="button"
+              disabled={isRunning}
+              aria-pressed={selectedProfile === profile}
+              onClick={() => {
+                setSelectedProfile(profile);
+                setSelectedPreset(presets.find((preset) => preset.profile === profile) ?? null);
+              }}
+              className={`cursor-pointer rounded border px-3 py-1.5 font-medium disabled:opacity-60 ${
+                selectedProfile === profile
+                  ? "border-[var(--primary)] bg-[var(--primary-soft)] text-[var(--primary)]"
+                  : "border-[var(--border-strong)] text-[var(--fg-muted)]"
+              }`}
+            >
+              {profile === "contest" ? t.runner.contestProfile : t.runner.genericProfile}
+            </button>
+          ))}
+        </div>
+
+        {presets.filter((preset) => preset.profile === selectedProfile).length > 0 && (
           <div className="flex flex-col gap-2 border-t border-[var(--border)] pt-3 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
             <span className="text-xs font-medium text-[var(--fg-muted)]">{t.runner.budgetLabel}</span>
             <div className="grid grid-cols-4 rounded border border-[var(--border)] bg-[var(--surface-muted)] p-0.5 text-xs sm:inline-flex">
-              {presets.map((preset) => {
+              {presets.filter((preset) => preset.profile === selectedProfile).map((preset) => {
                 const active = selectedPreset?.id === preset.id;
                 return (
                   <button
@@ -487,6 +529,59 @@ export function RunnerView({
             </div>
           </div>
         )}
+
+        {selectedProfile === "generic" && (
+          <div className="space-y-3 rounded border border-[var(--border)] bg-[var(--surface-muted)]/50 p-3">
+            <h4 className="text-xs font-semibold">{t.runner.genericConstraintsLabel}</h4>
+            <label className="flex items-center gap-2 text-xs text-[var(--fg)]">
+              <input
+                type="checkbox"
+                checked={lockAngles}
+                disabled={isRunning}
+                onChange={(event) => setLockAngles(event.target.checked)}
+              />
+              {t.runner.lockAnglesLabel}
+            </label>
+            <label className="block space-y-1 text-xs text-[var(--fg)]">
+              <span>{t.runner.defectsLabel}</span>
+              <textarea
+                value={defectText}
+                disabled={isRunning}
+                onChange={(event) => setDefectText(event.target.value)}
+                placeholder={t.runner.defectsPlaceholder}
+                rows={3}
+                className="w-full rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2 py-1.5 font-mono-num text-xs text-[var(--fg)]"
+              />
+              <span className="block text-[var(--fg-muted)]">{t.runner.defectsHint}</span>
+            </label>
+          </div>
+        )}
+
+        <div className="space-y-2 rounded border border-[var(--border)] bg-[var(--surface-muted)]/50 p-3">
+          <label className="flex items-start gap-2 text-xs font-medium text-[var(--fg)]">
+            <input
+              type="checkbox"
+              checked={toolpathEnabled}
+              disabled={isRunning}
+              onChange={(event) => setToolpathEnabled(event.target.checked)}
+              className="mt-0.5"
+            />
+            <span>Tối ưu đường cắt CNC (NN + 2-opt) sau khi chạy solver</span>
+          </label>
+          {toolpathEnabled && (
+            <div className="flex flex-wrap items-center gap-2 pl-6 text-xs text-[var(--fg-muted)]">
+              <span>Gốc máy home (mm)</span>
+              <label className="flex items-center gap-1">x
+                <input type="number" value={homeX} disabled={isRunning} onChange={(event) => setHomeX(event.target.value)}
+                  className="w-20 rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2 py-1 font-mono-num text-[var(--fg)]" />
+              </label>
+              <label className="flex items-center gap-1">y
+                <input type="number" value={homeY} disabled={isRunning} onChange={(event) => setHomeY(event.target.value)}
+                  className="w-20 rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2 py-1 font-mono-num text-[var(--fg)]" />
+              </label>
+            </div>
+          )}
+        </div>
 
         {resultsDir && (
           <div className="flex flex-col gap-1 rounded border border-[var(--border)] bg-[var(--surface-muted)]/60 px-3 py-2 text-xs text-[var(--fg-muted)] sm:flex-row sm:items-center sm:gap-2">
@@ -515,6 +610,7 @@ export function RunnerView({
               selectedFiles.length === 0 ||
               selectedSolvers.length === 0 ||
               !selectedPreset ||
+              (toolpathEnabled && (!homeX.trim() || !homeY.trim() || !Number.isFinite(Number(homeX)) || !Number.isFinite(Number(homeY)))) ||
               isRunning
             }
             onClick={handleRunAndSave}
@@ -570,6 +666,12 @@ export function RunnerView({
                 <span className="text-[var(--fg-muted)]">{t.runner.layoutsSavedLabel}: </span>
                 <span className="break-all font-semibold">{job.layoutsDir}</span>
               </div>
+              {job.toolpathOutputPath && (
+                <div>
+                  <span className="text-[var(--fg-muted)]">CNC toolpath JSON saved: </span>
+                  <span className="break-all font-semibold">{job.toolpathOutputPath}</span>
+                </div>
+              )}
             </div>
             <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
               <button
@@ -580,6 +682,20 @@ export function RunnerView({
                 <Eye className="h-3.5 w-3.5" aria-hidden="true" />
                 {t.runner.open2dNowBtn}
               </button>
+              {job.toolpathOutputPath && (
+                <button
+                  type="button"
+                  onClick={() => onOpenInspector(job.sourceId, {
+                    layoutId: job.toolpathLayoutId,
+                    outputPath: job.toolpathOutputPath!,
+                    home: job.request.toolpath?.home ?? [0, 0],
+                  })}
+                  className="inline-flex h-9 w-full cursor-pointer items-center justify-center gap-1.5 rounded border border-[var(--success)]/50 bg-[var(--surface)] px-3 text-xs font-semibold text-[var(--success)] hover:bg-[var(--success-soft)] sm:w-auto"
+                >
+                  <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                  Open CNC path in Inspector
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => onOpenResults(job.sourceId)}
