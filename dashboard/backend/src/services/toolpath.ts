@@ -69,8 +69,8 @@ function makePiece(index: number, id: string, boundary: [number, number][], cent
   return { index, pieceId: id, centroid: pieceCenter, boundary };
 }
 
-function radius(id: string, catalog: Map<string, Obj>): number {
-  const value = catalog.get(id)?.radius;
+function radius(id: string, catalog: Map<string, Obj>, placementRadius?: unknown): number {
+  const value = placementRadius ?? catalog.get(id)?.radius;
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
     throw new Error(`Circle piece_id ${JSON.stringify(id)} is missing a positive radius in inputJson`);
   }
@@ -120,7 +120,7 @@ function parsePieces(input: Obj, solution: Obj, format: "official" | "internal")
       pieces.push(makePiece(pieces.length, id, samplePolygon(boundary), centroid(boundary)));
       return;
     }
-    pieces.push(makePiece(pieces.length, id, circle(center, radius(id, catalog)), center));
+    pieces.push(makePiece(pieces.length, id, circle(center, radius(id, catalog, placement.radius)), center));
     void setIndex;
   };
   if (format === "official") {
@@ -150,15 +150,50 @@ function nearestBoundary(origin: [number, number], piece: Piece): { point: [numb
   return { point: nearest, distance: best };
 }
 
-function startCandidates(pieces: Piece[], home: [number, number], L: number, W: number): number[] {
-  if (pieces.length <= 200) return pieces.map((p) => p.index);
-  const selected = new Set(pieces.map((p) => p.index)
-    .sort((a, b) => nearestBoundary(home, pieces[a]).distance - nearestBoundary(home, pieces[b]).distance)
-    .slice(0, 16));
-  for (const corner of [home, [home[0] + L, home[1]], [home[0], home[1] + W], [home[0] + L, home[1] + W]] as [number, number][]) {
-    selected.add(pieces.reduce((best, p) => nearestBoundary(corner, p).distance < nearestBoundary(corner, pieces[best]).distance ? p.index : best, 0));
+function choosePiercePoints(order: number[], pieces: Piece[], home: [number, number]): [number, number][] {
+  if (!order.length) return [];
+  const pierce = order.map((index) => [...pieces[index].boundary[0]] as [number, number]);
+  for (let pass = 0; pass < 2; pass++) {
+    for (let position = 0; position < order.length; position++) {
+      const previous = position === 0 ? home : pierce[position - 1];
+      const following = position + 1 < order.length ? pierce[position + 1] : null;
+      let best = pieces[order[position]].boundary[0];
+      let bestCost = Number.POSITIVE_INFINITY;
+      for (const candidate of pieces[order[position]].boundary) {
+        const cost = distance(previous, candidate) + (following ? distance(candidate, following) : 0);
+        if (cost < bestCost) { best = candidate; bestCost = cost; }
+      }
+      pierce[position] = best;
+    }
   }
-  return [...selected].sort((a, b) => a - b);
+  return pierce;
+}
+
+function segmentLength(segments: ToolpathSegment[]): number {
+  return segments.reduce((sum, segment) => sum + distance(segment.from, segment.to), 0);
+}
+
+function assertRouteSane(order: number[], segments: ToolpathSegment[], pieceCount: number): void {
+  if (order.length !== pieceCount || new Set(order).size !== pieceCount
+    || order.some((piece) => piece < 0 || piece >= pieceCount)) {
+    throw new Error("Optimized cut order must contain every piece exactly once");
+  }
+  if (segments.length !== Math.max(0, pieceCount - 1)) {
+    throw new Error("Rapid segment count must be piece_count - 1");
+  }
+  for (let i = 0; i + 1 < segments.length; i++) {
+    if (segments[i].to[0] !== segments[i + 1].from[0]
+      || segments[i].to[1] !== segments[i + 1].from[1]) {
+      throw new Error("Rapid segments must form one continuous polyline");
+    }
+  }
+}
+
+function startCandidates(pieces: Piece[], home: [number, number]): number[] {
+  if (pieces.length <= 200) return pieces.map((p) => p.index);
+  return pieces.map((p) => p.index)
+    .sort((a, b) => nearestBoundary(home, pieces[a]).distance - nearestBoundary(home, pieces[b]).distance)
+    .slice(0, 16);
 }
 
 function nearestNeighbor(pieces: Piece[], start: number): number[] {
@@ -178,30 +213,98 @@ function nearestNeighbor(pieces: Piece[], start: number): number[] {
   return route;
 }
 
-function twoOpt(route: number[], pieces: Piece[]): number[] {
-  const out = [...route]; const count = out.length;
-  if (count < 4) return out;
-  const iterations = count > 1_000 ? 2 : count > 50 ? 4 : 10;
-  const maxChecks = count > 1_000 ? 20_000 : 250_000;
-  const stride = Math.max(1, Math.ceil((count - 2) / 1_000));
-  const lefts = Array.from({ length: Math.ceil((count - 2) / stride) }, (_, i) => i * stride);
-  const checksPerLeft = Math.max(1, Math.floor(maxChecks / lefts.length));
-  for (let iteration = 0; iteration < iterations; iteration++) {
-    let bestGain = 0; let bestPair: [number, number] | null = null;
-    for (const left of lefts) {
-      const oldFirst = distance(pieces[out[left]].centroid, pieces[out[left + 1]].centroid);
-      const rem = count - left - 2; const rightStride = Math.max(1, Math.ceil(rem / checksPerLeft));
-      for (let right = left + 2; right < count; right += rightStride) {
-        let oldD = oldFirst; let newD = distance(pieces[out[left]].centroid, pieces[out[right]].centroid);
-        if (right + 1 < count) {
-          oldD += distance(pieces[out[right]].centroid, pieces[out[right + 1]].centroid);
-          newD += distance(pieces[out[left + 1]].centroid, pieces[out[right + 1]].centroid);
+function nearestPieceNeighbors(pieces: Piece[], limit: number): number[][] {
+  return pieces.map((piece, index) => {
+    const heapIndices: number[] = [];
+    const heapDistances: number[] = [];
+    for (const candidate of pieces) {
+      if (candidate.index === index) continue;
+      const candidateDistance = distance(piece.centroid, candidate.centroid);
+      if (heapIndices.length < limit) {
+        let position = heapIndices.length;
+        heapIndices.push(candidate.index);
+        heapDistances.push(candidateDistance);
+        while (position > 0) {
+          const parent = Math.floor((position - 1) / 2);
+          if (heapDistances[parent] >= candidateDistance) break;
+          heapIndices[position] = heapIndices[parent];
+          heapDistances[position] = heapDistances[parent];
+          position = parent;
         }
-        if (oldD - newD > bestGain) { bestGain = oldD - newD; bestPair = [left, right]; }
+        heapIndices[position] = candidate.index;
+        heapDistances[position] = candidateDistance;
+      } else if (candidateDistance < heapDistances[0]) {
+        let position = 0;
+        while (true) {
+          const left = position * 2 + 1;
+          const right = left + 1;
+          if (left >= limit) break;
+          const farther = right < limit && heapDistances[right] > heapDistances[left] ? right : left;
+          if (heapDistances[farther] <= candidateDistance) break;
+          heapIndices[position] = heapIndices[farther];
+          heapDistances[position] = heapDistances[farther];
+          position = farther;
+        }
+        heapIndices[position] = candidate.index;
+        heapDistances[position] = candidateDistance;
+      }
+    }
+    return heapIndices.map((neighbor, position) => ({ neighbor, distance: heapDistances[position] }))
+      .sort((a, b) => a.distance - b.distance)
+      .map((entry) => entry.neighbor);
+  });
+}
+
+function twoOpt(
+  route: number[], edgeDistance: (a: number, b: number) => number,
+  homeDistances: number[], neighbors: number[][] | null,
+): number[] {
+  const out = [...route]; const exact = out.length <= 200;
+  if (out.length < 2) return out;
+  const homeStarts = Array.from({ length: out.length }, (_, piece) => piece)
+    .sort((a, b) => homeDistances[a] - homeDistances[b]).slice(0, 16);
+  const maxIterations = exact ? Number.POSITIVE_INFINITY : 40;
+  for (let iteration = 0; iteration < maxIterations; iteration++) {
+    let bestGain = 1e-9; let bestPair: [number, number] | null = null;
+    const positions = new Int32Array(out.length);
+    out.forEach((piece, position) => { positions[piece] = position; });
+    for (let left = -1; left < out.length - 1; left++) {
+      let rights: number[];
+      if (exact) {
+        rights = Array.from({ length: Math.max(0, out.length - left - 2) }, (_, i) => left + 2 + i);
+      } else {
+        const anchor = left < 0 ? out[0] : out[left];
+        const candidateRights = new Set((neighbors?.[anchor] ?? []).map((piece) => positions[piece]));
+        if (left < 0) {
+          for (const piece of homeStarts) candidateRights.add(positions[piece]);
+        } else {
+          for (const piece of neighbors?.[out[left + 1]] ?? []) candidateRights.add(positions[piece] - 1);
+        }
+        rights = [...candidateRights].filter((position) => position >= left + 2 && position < out.length)
+          .sort((a, b) => a - b);
+      }
+      for (const right of rights) {
+        let oldDistance: number; let newDistance: number;
+        if (left < 0) {
+          oldDistance = homeDistances[out[0]];
+          newDistance = homeDistances[out[right]];
+        } else {
+          oldDistance = edgeDistance(out[left], out[left + 1]);
+          newDistance = edgeDistance(out[left], out[right]);
+        }
+        if (right + 1 < out.length) {
+          oldDistance += edgeDistance(out[right], out[right + 1]);
+          newDistance += edgeDistance(out[left + 1], out[right + 1]);
+        }
+        if (oldDistance - newDistance > bestGain) {
+          bestGain = oldDistance - newDistance; bestPair = [left, right];
+        }
       }
     }
     if (!bestPair) break;
-    const [left, right] = bestPair; out.splice(left + 1, right - left, ...out.slice(left + 1, right + 1).reverse());
+    const [left, right] = bestPair;
+    const reversed = out.slice(left + 1, right + 1).reverse();
+    out.splice(left + 1, reversed.length, ...reversed);
   }
   return out;
 }
@@ -226,26 +329,23 @@ function pairFor(aIndex: number, bIndex: number, pieces: Piece[], cache: Map<str
 
 function makeRoute(
   order: number[], pieces: Piece[], home: [number, number], originalTotal: number,
-  cache: Map<string, Pair>, work: { checks: number },
 ): ToolpathRoute {
   if (!order.length) {
     return { cut_order: [], start_point: null, end_point: null, origin_to_start_mm: 0,
       inter_piece_rapid_mm: 0, total_rapid_mm: 0, reduction_pct: 0, rapid_segments: [] };
   }
-  const first = nearestBoundary(home, pieces[order[0]]);
-  const rapidSegments: ToolpathSegment[] = [{ from: home, to: first.point }];
-  let interPiece = 0; let end = first.point;
-  for (let i = 0; i + 1 < order.length; i++) {
-    const pair = pairFor(order[i], order[i + 1], pieces, cache, work);
-    rapidSegments.push({ from: pair.from, to: pair.to });
-    interPiece += pair.distance; end = pair.to;
-  }
-  const total = first.distance + interPiece;
-  const startPoint: ToolpathPoint = { x: first.point[0], y: first.point[1], piece_index: order[0], piece_id: pieces[order[0]].pieceId };
-  const endPoint: ToolpathPoint = { x: end[0], y: end[1], piece_index: order[order.length - 1], piece_id: pieces[order[order.length - 1]].pieceId };
+  const pierce = choosePiercePoints(order, pieces, home);
+  const rapidSegments = pierce.slice(0, -1).map((from, i) => ({ from, to: pierce[i + 1] }));
+  const interPiece = segmentLength(rapidSegments);
+  const originDistance = distance(home, pierce[0]);
+  const total = originDistance + interPiece;
+  const startPoint: ToolpathPoint = { x: pierce[0][0], y: pierce[0][1], piece_index: order[0], piece_id: pieces[order[0]].pieceId };
+  const lastPierce = pierce[pierce.length - 1];
+  const endPoint: ToolpathPoint = { x: lastPierce[0], y: lastPierce[1], piece_index: order[order.length - 1], piece_id: pieces[order[order.length - 1]].pieceId };
+  assertRouteSane(order, rapidSegments, pieces.length);
   return {
     cut_order: order, start_point: startPoint, end_point: endPoint,
-    origin_to_start_mm: first.distance, inter_piece_rapid_mm: interPiece, total_rapid_mm: total,
+    origin_to_start_mm: originDistance, inter_piece_rapid_mm: interPiece, total_rapid_mm: total,
     reduction_pct: originalTotal > 0 ? Number(((originalTotal - total) / originalTotal * 100).toFixed(2)) : 0,
     rapid_segments: rapidSegments,
   };
@@ -256,23 +356,34 @@ export function optimizeToolpath(
   home: [number, number] = [0, 0],
 ): ToolpathResult {
   const input = parse(inputValue, "inputJson"); const solution = parse(solutionValue, "solutionJson");
-  const { pieces, L, W } = parsePieces(input, solution, format);
+  const { pieces } = parsePieces(input, solution, format);
   const cache = new Map<string, Pair>(); const work = { checks: 0 };
   const originalOrder = pieces.map((p) => p.index);
-  const original = makeRoute(originalOrder, pieces, home, 0, cache, work);
-  const starts = startCandidates(pieces, home, L, W);
+  const original = makeRoute(originalOrder, pieces, home, 0);
+  const starts = startCandidates(pieces, home);
   let bestNN: ToolpathRoute | null = null; let bestTwoOpt: ToolpathRoute | null = null;
-  for (const start of starts) {
-    const nnOrder = nearestNeighbor(pieces, start);
-    const nn = makeRoute(nnOrder, pieces, home, original.total_rapid_mm, cache, work);
-    if (!bestNN || nn.total_rapid_mm < bestNN.total_rapid_mm) bestNN = nn;
-    const improved = makeRoute(twoOpt(nnOrder, pieces), pieces, home, original.total_rapid_mm, cache, work);
-    if (!bestTwoOpt || improved.total_rapid_mm < bestTwoOpt.total_rapid_mm) bestTwoOpt = improved;
+  const edgeDistance = (a: number, b: number) => pairFor(a, b, pieces, cache, work).distance;
+  const homeDistances = pieces.map((piece) => nearestBoundary(home, piece).distance);
+  const neighbors = pieces.length <= 200 ? null : nearestPieceNeighbors(pieces, 16);
+  const initialRoutes = starts.map((start) => {
+    const order = nearestNeighbor(pieces, start);
+    const roughTotal = homeDistances[order[0]] + order.slice(0, -1)
+      .reduce((sum, piece, i) => sum + edgeDistance(piece, order[i + 1]), 0);
+    const route = makeRoute(order, pieces, home, original.total_rapid_mm);
+    if (!bestNN || route.total_rapid_mm < bestNN.total_rapid_mm) bestNN = route;
+    return { order, roughTotal };
+  }).sort((a, b) => a.roughTotal - b.roughTotal).slice(0, 8);
+  for (const { order } of initialRoutes) {
+    const improvedOrder = twoOpt(order, edgeDistance, homeDistances, neighbors);
+    for (const candidateOrder of [improvedOrder, [...improvedOrder].reverse()]) {
+      const improved = makeRoute(candidateOrder, pieces, home, original.total_rapid_mm);
+      if (!bestTwoOpt || improved.total_rapid_mm < bestTwoOpt.total_rapid_mm) bestTwoOpt = improved;
+    }
   }
   return {
     home, piece_count: pieces.length, original,
-    nearestNeighbor: bestNN ?? makeRoute([], pieces, home, original.total_rapid_mm, cache, work),
-    twoOpt: bestTwoOpt ?? makeRoute([], pieces, home, original.total_rapid_mm, cache, work),
+    nearestNeighbor: bestNN ?? makeRoute([], pieces, home, original.total_rapid_mm),
+    twoOpt: bestTwoOpt ?? makeRoute([], pieces, home, original.total_rapid_mm),
   };
 }
 

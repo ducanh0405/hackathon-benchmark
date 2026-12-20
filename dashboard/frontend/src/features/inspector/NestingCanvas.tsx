@@ -48,6 +48,7 @@ export interface NestingCanvasProps {
   drawDefects?: boolean;
   onAddDefect?: (defect: DefectRect) => void;
   toolpathRoute?: ToolpathRoute | null;
+  toolpathHome?: [number, number];
 }
 
 function drawDefect(ctx: CanvasRenderingContext2D, viewport: SheetViewport, defect: DefectRect) {
@@ -97,6 +98,7 @@ export function NestingCanvas({
   drawDefects = false,
   onAddDefect,
   toolpathRoute = null,
+  toolpathHome = [0, 0],
 }: NestingCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const internalCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -327,22 +329,42 @@ export function NestingCanvas({
       ctx.fillStyle = "#F59E0B";
       ctx.lineWidth = 1.8;
       ctx.setLineDash([7, 5]);
-      for (const [index, move] of toolpathRoute.rapid_segments.entries()) {
-        const start = worldToScreen(move.from, viewport);
-        const end = worldToScreen(move.to, viewport);
-        if (index === 0) {
-          ctx.strokeStyle = "#16A34A";
-          ctx.lineWidth = 1.2;
-          ctx.setLineDash([4, 4]);
-        } else {
-          ctx.strokeStyle = "#E11D48";
-          ctx.lineWidth = 1.8;
-          ctx.setLineDash([7, 5]);
-        }
+      if (toolpathRoute.start_point) {
+        const home = worldToScreen(toolpathHome, viewport);
+        const start = worldToScreen([toolpathRoute.start_point.x, toolpathRoute.start_point.y], viewport);
+        ctx.strokeStyle = "#16A34A";
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath(); ctx.moveTo(home[0], home[1]); ctx.lineTo(start[0], start[1]); ctx.stroke();
+        const angle = Math.atan2(start[1] - home[1], start[0] - home[0]);
+        ctx.setLineDash([]);
         ctx.beginPath();
         ctx.moveTo(start[0], start[1]);
-        ctx.lineTo(end[0], end[1]);
+        ctx.lineTo(start[0] - 7 * Math.cos(angle - Math.PI / 6), start[1] - 7 * Math.sin(angle - Math.PI / 6));
+        ctx.moveTo(start[0], start[1]);
+        ctx.lineTo(start[0] - 7 * Math.cos(angle + Math.PI / 6), start[1] - 7 * Math.sin(angle + Math.PI / 6));
         ctx.stroke();
+      }
+      ctx.strokeStyle = "#E11D48";
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash([7, 5]);
+      const routePoints: [number, number][] = toolpathRoute.start_point
+        ? [[toolpathRoute.start_point.x, toolpathRoute.start_point.y],
+          ...toolpathRoute.rapid_segments.map((segment) => segment.to)]
+        : [];
+      if (routePoints.length > 1) {
+        ctx.beginPath();
+        const first = worldToScreen(routePoints[0], viewport);
+        ctx.moveTo(first[0], first[1]);
+        for (const point of routePoints.slice(1)) {
+          const [x, y] = worldToScreen(point, viewport);
+          ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+      }
+      for (const move of toolpathRoute.rapid_segments) {
+        const start = worldToScreen(move.from, viewport);
+        const end = worldToScreen(move.to, viewport);
         const angle = Math.atan2(end[1] - start[1], end[0] - start[0]);
         ctx.setLineDash([]);
         ctx.beginPath();
@@ -351,13 +373,14 @@ export function NestingCanvas({
         ctx.moveTo(end[0], end[1]);
         ctx.lineTo(end[0] - 7 * Math.cos(angle + Math.PI / 6), end[1] - 7 * Math.sin(angle + Math.PI / 6));
         ctx.stroke();
-        if (index > 0) {
-          ctx.fillStyle = "#F59E0B";
-          ctx.beginPath();
-          ctx.arc(start[0], start[1], 2.4, 0, Math.PI * 2);
-          ctx.arc(end[0], end[1], 2.4, 0, Math.PI * 2);
-          ctx.fill();
-        }
+      }
+      if (toolpathRoute.cut_order.length <= 100) {
+        ctx.fillStyle = darkMode ? "#FDE68A" : "#92400E";
+        ctx.font = '600 9px "JetBrains Mono", Consolas, monospace';
+        routePoints.forEach((point, index) => {
+          const [x, y] = worldToScreen(point, viewport);
+          ctx.fillText(String(index + 1), x + 5, y - 5);
+        });
       }
       if (toolpathRoute.start_point) {
         const [sx, sy] = worldToScreen([toolpathRoute.start_point.x, toolpathRoute.start_point.y], viewport);

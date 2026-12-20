@@ -789,6 +789,7 @@ export function InspectorView({
                         ? toolpathResult?.twoOpt
                         : null
                   }
+                  toolpathHome={toolpathResult?.home ?? [0, 0]}
                 />
               ) : (
                 <div className="flex h-full flex-col items-center justify-center gap-3 px-4 text-center text-xs text-[var(--fg-subtle)]">

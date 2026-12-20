@@ -38,7 +38,7 @@ describe("Backend REST API & Rust CLI integration", () => {
       .expect(200);
 
     expect(response.body.original.cut_order).toHaveLength(1);
-    expect(response.body.original.rapid_segments).toHaveLength(1);
+    expect(response.body.original.rapid_segments).toHaveLength(0);
     expect(response.body.twoOpt.inter_piece_rapid_mm).toBe(0);
     const saved = await request(app)
       .post("/api/toolpath/optimize")

@@ -106,29 +106,44 @@ def distance(first: Point, second: Point) -> float:
     return math.hypot(first[0] - second[0], first[1] - second[1])
 
 
-def rapid_segments(
-    route: list[int], candidates: list[list[Point]]
-) -> tuple[list[tuple[Point, Point]], float]:
-    segments = []
-    total_distance = 0.0
-    for first, second in zip(route, route[1:]):
-        start, end, segment_distance = closest_boundary_pair(candidates[first], candidates[second])
-        segments.append((start, end))
-        total_distance += segment_distance
-    return segments, total_distance
+def boundary_distance(first: list[Point], second: list[Point]) -> float:
+    return min(distance(a, b) for a in first for b in second)
 
 
-def center_distance_matrix(points: list[Point]) -> Any:
-    import numpy as np
+def choose_pierce_points(
+    route: list[int], candidates: list[list[Point]], home: Point, passes: int = 2
+) -> list[Point]:
+    if not route:
+        return []
+    pierce = [candidates[index][0] for index in route]
+    for _ in range(passes):
+        for position, piece_index in enumerate(route):
+            previous = home if position == 0 else pierce[position - 1]
+            following = pierce[position + 1] if position + 1 < len(route) else None
+            pierce[position] = min(
+                candidates[piece_index],
+                key=lambda point: distance(previous, point)
+                + (distance(point, following) if following is not None else 0.0),
+            )
+    return pierce
 
-    coordinates = np.asarray(points, dtype=float)
-    differences = coordinates[:, None, :] - coordinates[None, :, :]
-    return np.hypot(differences[:, :, 0], differences[:, :, 1])
+
+def segments_between(points: list[Point]) -> tuple[list[tuple[Point, Point]], float]:
+    segments = list(zip(points, points[1:]))
+    return segments, sum(distance(start, end) for start, end in segments)
+
+
+def assert_route_sane(route: list[int], segments: list[tuple[Point, Point]], count: int) -> None:
+    if len(route) != count or sorted(route) != list(range(count)):
+        raise ValueError("optimized cut order must contain every piece exactly once")
+    if len(segments) != max(0, count - 1):
+        raise ValueError("rapid segment count must be piece_count - 1")
+    if any(segments[index][1] != segments[index + 1][0] for index in range(len(segments) - 1)):
+        raise ValueError("rapid segments must form one continuous polyline")
 
 
 def nearest_neighbor(
-    points: list[Point], start: int | None = None, distance_matrix: Any = None,
-    home: Point = (0.0, 0.0),
+    points: list[Point], start: int | None = None, home: Point = (0.0, 0.0),
 ) -> list[int]:
     if not points:
         return []
@@ -144,11 +159,8 @@ def nearest_neighbor(
     route = [current]
     remaining[current] = False
     while remaining.any():
-        if distance_matrix is None:
-            delta = coordinates - coordinates[current]
-            available_distances = np.hypot(delta[:, 0], delta[:, 1])
-        else:
-            available_distances = distance_matrix[current].copy()
+        delta = coordinates - coordinates[current]
+        available_distances = np.hypot(delta[:, 0], delta[:, 1])
         available_distances[~remaining] = np.inf
         current = int(np.argmin(available_distances))
         route.append(current)
@@ -157,52 +169,60 @@ def nearest_neighbor(
 
 
 def two_opt(
-    route: list[int], points: list[Point], distance_matrix: Any = None, fast: bool = False
+    route: list[int],
+    edge_distance: Any,
+    home_distances: list[float],
+    candidate_neighbors: list[list[int]] | None = None,
 ) -> list[int]:
-    """Apply bounded best-improvement 2-opt to the open travel path."""
-    if len(route) < 4:
+    """Improve the open path using actual boundary-to-boundary costs."""
+    if len(route) < 2:
         return route.copy()
 
     route = route.copy()
-    large_layout = len(route) > 1_000
-    if fast:
-        max_iterations = 2 if large_layout else 4 if len(route) > 50 else 10
-        max_checks_per_iteration = 20_000 if large_layout else 5_000
-    else:
-        max_iterations = 2 if large_layout else 10
-        max_checks_per_iteration = 250_000
-    left_stride = max(1, math.ceil((len(route) - 2) / 1_000))
-    left_indices = range(0, len(route) - 2, left_stride)
-    checks_per_left = max(1, max_checks_per_iteration // len(left_indices))
-
-    for _ in range(max_iterations):
-        best_gain = 0.0
+    exact = len(route) <= 200
+    max_iterations = math.inf if exact else 40
+    home_starts = sorted(range(len(route)), key=home_distances.__getitem__)[:16]
+    iteration = 0
+    while iteration < max_iterations:
+        iteration += 1
+        best_gain = 1e-9
         best_pair: tuple[int, int] | None = None
-        for left in left_indices:
-            if distance_matrix is None:
-                old_first_edge = distance(points[route[left]], points[route[left + 1]])
+        positions = {piece: position for position, piece in enumerate(route)}
+        for left in range(-1, len(route) - 1):
+            if exact:
+                rights = range(left + 2, len(route))
             else:
-                old_first_edge = distance_matrix[route[left], route[left + 1]]
-            remaining = len(route) - left - 2
-            right_stride = max(1, math.ceil(remaining / checks_per_left))
-            for right in range(left + 2, len(route), right_stride):
-                old_distance = old_first_edge
-                if distance_matrix is None:
-                    new_distance = distance(points[route[left]], points[route[right]])
+                anchor = route[0] if left < 0 else route[left]
+                candidate_rights = {
+                    positions[piece]
+                    for piece in (candidate_neighbors[anchor] if candidate_neighbors else [])
+                }
+                if left < 0:
+                    candidate_rights.update(positions[piece] for piece in home_starts)
+                elif candidate_neighbors:
+                    candidate_rights.update(
+                        positions[piece] - 1 for piece in candidate_neighbors[route[left + 1]]
+                    )
+                rights = sorted(
+                    right for right in candidate_rights
+                    if left + 2 <= right < len(route)
+                )
+            for right in rights:
+                first = route[0] if left < 0 else route[left]
+                reversed_first = route[right]
+                if left < 0:
+                    old_distance = home_distances[route[0]]
+                    new_distance = home_distances[reversed_first]
                 else:
-                    new_distance = distance_matrix[route[left], route[right]]
+                    old_distance = edge_distance(first, route[left + 1])
+                    new_distance = edge_distance(first, reversed_first)
                 if right + 1 < len(route):
-                    if distance_matrix is None:
-                        old_distance += distance(points[route[right]], points[route[right + 1]])
-                        new_distance += distance(points[route[left + 1]], points[route[right + 1]])
-                    else:
-                        old_distance += distance_matrix[route[right], route[right + 1]]
-                        new_distance += distance_matrix[route[left + 1], route[right + 1]]
+                    old_distance += edge_distance(route[right], route[right + 1])
+                    new_distance += edge_distance(route[left + 1], route[right + 1])
                 gain = old_distance - new_distance
                 if gain > best_gain:
                     best_gain = gain
                     best_pair = (left, right)
-
         if best_pair is None:
             break
         left, right = best_pair
@@ -240,71 +260,13 @@ def nearest_boundary_point(point: Point, candidates: list[Point]) -> tuple[Point
     return nearest, distance(point, nearest)
 
 
-def closest_boundary_pair(first: list[Point], second: list[Point]) -> tuple[Point, Point, float]:
-    import numpy as np
-
-    first_points = np.asarray(first, dtype=float)
-    second_points = np.asarray(second, dtype=float)
-    delta_x = first_points[:, None, 0] - second_points[None, :, 0]
-    delta_y = first_points[:, None, 1] - second_points[None, :, 1]
-    squared_distances = delta_x * delta_x + delta_y * delta_y
-    flat_index = int(np.argmin(squared_distances))
-    first_index, second_index = divmod(flat_index, len(second))
-    return (
-        first[first_index],
-        second[second_index],
-        math.sqrt(float(squared_distances[first_index, second_index])),
-    )
-
-
-def route_boundary_segments(
-    route: list[int], candidates: list[list[Point]], pair_cache: dict[tuple[int, int], tuple[Point, Point, float]]
-) -> tuple[list[tuple[Point, Point]], float]:
-    segments: list[tuple[Point, Point]] = []
-    total_distance = 0.0
-    for first, second in zip(route, route[1:]):
-        key = (min(first, second), max(first, second))
-        if key not in pair_cache:
-            start, end, segment_distance = closest_boundary_pair(
-                candidates[key[0]], candidates[key[1]]
-            )
-            if first > second:
-                start, end = end, start
-            pair_cache[key] = (start, end, segment_distance)
-        start, end, segment_distance = pair_cache[key]
-        if first > second:
-            start, end = end, start
-        segments.append((start, end))
-        total_distance += segment_distance
-    return segments, total_distance
-
-
 def start_candidates(candidates: list[list[Point]], home: Point) -> list[int]:
     count = len(candidates)
     if count <= 200:
         return list(range(count))
-
-    anchors = [
-        home,
-        (home[0] + RUN1_SHEET_WIDTH, home[1]),
-        (home[0], home[1] + RUN1_SHEET_HEIGHT),
-        (home[0] + RUN1_SHEET_WIDTH, home[1] + RUN1_SHEET_HEIGHT),
-    ]
-    selected = {
-        index
-        for index, _ in sorted(
-            enumerate(candidates),
-            key=lambda item: nearest_boundary_point(home, item[1])[1],
-        )[:16]
-    }
-    for anchor in anchors:
-        selected.add(
-            min(
-                range(count),
-                key=lambda index: nearest_boundary_point(anchor, candidates[index])[1],
-            )
-        )
-    return sorted(selected)
+    return sorted(
+        range(count), key=lambda index: nearest_boundary_point(home, candidates[index])[1]
+    )[:16]
 
 
 def optimize_route(
@@ -312,30 +274,66 @@ def optimize_route(
 ) -> dict[str, Any]:
     if not points:
         return {
-            "route": [], "segments": [], "start_point": None, "end_point": None,
-            "origin_to_start": 0.0, "inter_piece_distance": 0.0,
+            "route": [], "pierce_points": [], "segments": [], "start_point": None,
+            "end_point": None, "origin_to_start": 0.0, "inter_piece_distance": 0.0,
         }
 
-    distance_matrix = center_distance_matrix(points) if len(points) <= 1_500 else None
-    pair_cache: dict[tuple[int, int], tuple[Point, Point, float]] = {}
-    best: tuple[float, list[int], Point, float, list[tuple[Point, Point]], float] | None = None
+    edge_cache: dict[tuple[int, int], float] = {}
+
+    def edge_distance(first: int, second: int) -> float:
+        key = (min(first, second), max(first, second))
+        if key not in edge_cache:
+            edge_cache[key] = boundary_distance(candidates[key[0]], candidates[key[1]])
+        return edge_cache[key]
+
+    home_distances = [nearest_boundary_point(home, piece)[1] for piece in candidates]
+    candidate_neighbors = None
+    if len(points) > 200:
+        import numpy as np
+
+        coordinates = np.asarray(points, dtype=float)
+        candidate_neighbors = []
+        for index, (x, y) in enumerate(points):
+            dx = coordinates[:, 0] - x
+            dy = coordinates[:, 1] - y
+            nearest = np.argpartition(dx * dx + dy * dy, min(16, len(points) - 1))[:17]
+            candidate_neighbors.append([int(other) for other in nearest if int(other) != index])
+
+    start_routes: list[tuple[float, list[int]]] = []
     for start in start_candidates(candidates, home):
-        route = two_opt(
-            nearest_neighbor(points, start, distance_matrix, home), points, distance_matrix, fast=True
+        route = nearest_neighbor(points, start, home=home)
+        rough_cost = home_distances[route[0]] + sum(
+            edge_distance(a, b) for a, b in zip(route, route[1:])
         )
-        start_point, origin_distance = nearest_boundary_point(home, candidates[route[0]])
-        segments, inter_piece_distance = route_boundary_segments(route, candidates, pair_cache)
-        total_distance = origin_distance + inter_piece_distance
-        if best is None or total_distance < best[0]:
-            best = (total_distance, route, start_point, origin_distance, segments, inter_piece_distance)
+        start_routes.append((rough_cost, route))
+    start_routes.sort(key=lambda item: item[0])
+
+    best: tuple[float, list[int], list[Point], float, list[tuple[Point, Point]], float] | None = None
+    for _, initial_route in start_routes[: min(8, len(start_routes))]:
+        improved_route = two_opt(
+            initial_route, edge_distance, home_distances, candidate_neighbors
+        )
+        for route_candidate in (improved_route, list(reversed(improved_route))):
+            pierce_points = choose_pierce_points(route_candidate, candidates, home)
+            segments, inter_piece_distance = segments_between(pierce_points)
+            start_point = pierce_points[0]
+            origin_distance = distance(home, start_point)
+            total_distance = origin_distance + inter_piece_distance
+            if best is None or total_distance < best[0]:
+                best = (
+                    total_distance, route_candidate, pierce_points, origin_distance,
+                    segments, inter_piece_distance,
+                )
 
     assert best is not None
-    _, route, start_point, origin_distance, segments, inter_piece_distance = best
+    _, route, pierce_points, origin_distance, segments, inter_piece_distance = best
+    assert_route_sane(route, segments, len(points))
     return {
         "route": route,
+        "pierce_points": pierce_points,
         "segments": segments,
-        "start_point": start_point,
-        "end_point": segments[-1][1] if segments else start_point,
+        "start_point": pierce_points[0],
+        "end_point": pierce_points[-1],
         "origin_to_start": origin_distance,
         "inter_piece_distance": inter_piece_distance,
     }
@@ -352,9 +350,8 @@ def write_toolpath_json(result: dict[str, Any]) -> None:
         "rapid_segments": [],
     }
     if result["start_point"] is not None:
-        all_segments = [(result["home"], result["start_point"]), *result["optimized_segments"]]
         payload["rapid_segments"] = [
-            [list(start), list(end)] for start, end in all_segments
+            [list(start), list(end)] for start, end in result["optimized_segments"]
         ]
     TOOLPATH_DIR.mkdir(parents=True, exist_ok=True)
     output_path = TOOLPATH_DIR / f"{Path(result['name']).stem}.toolpath.json"
@@ -435,8 +432,10 @@ def analyze_file(
     placements, points, candidates = read_layout(path, circle_radii)
     original_route = list(range(len(points)))
     nn_route = nearest_neighbor(points, home=home)
-    original_segments, original_length = rapid_segments(original_route, candidates)
-    nn_segments, nn_length = rapid_segments(nn_route, candidates)
+    original_pierce = choose_pierce_points(original_route, candidates, home)
+    nn_pierce = choose_pierce_points(nn_route, candidates, home)
+    original_segments, original_length = segments_between(original_pierce)
+    nn_segments, nn_length = segments_between(nn_pierce)
     optimized = optimize_route(points, candidates, home)
     result = {
         "name": path.name,
@@ -449,6 +448,7 @@ def analyze_file(
         "original_segments": original_segments,
         "nn_segments": nn_segments,
         "optimized_segments": optimized["segments"],
+        "pierce_points": optimized["pierce_points"],
         "original_length": original_length,
         "nn_length": nn_length,
         "optimized_length": optimized["inter_piece_distance"],
@@ -491,8 +491,9 @@ def write_report(results: list[dict[str, Any]], plot_source: dict[str, Any] | No
         )
     content = "# Toolpath travel-distance comparison\n\n"
     content += (
-        "Thứ tự mảnh khởi tạo bằng centroid (tâm với hình tròn), sau đó chọn tuyến NN + 2-opt "
-        "có tổng khoảng cách biên nhỏ nhất, bao gồm chặng từ home tới điểm hạ dao đầu tiên. "
+        "Mỗi mảnh dùng một pierce point duy nhất; coordinate descent cập nhật pierce point "
+        "theo hai láng giềng. 2-opt tối ưu chi phí khoảng cách biên thực tế, hội tụ hoàn toàn "
+        "với tối đa 200 mảnh và dùng danh sách láng giềng cục bộ cho layout lớn hơn. "
         "Cột Sau 2-opt chỉ tính rapid giữa các mảnh; chặng từ home được báo riêng. "
         "Hình tròn lấy 12 điểm đều trên chu vi; bán kính lấy từ file input. "
         "Phần trăm giảm tính so với thứ tự gốc.\n\n"
@@ -567,6 +568,11 @@ def plot_comparison(result: dict[str, Any]) -> None:
         )
         if not title.startswith("Original"):
             draw_toolpath_markers(axis, result)
+            for order, point in enumerate(result["pierce_points"], start=1):
+                axis.annotate(
+                    str(order), point, xytext=(4, 4), textcoords="offset points",
+                    fontsize=6, color="tab:orange", zorder=9,
+                )
         axis.set_title(title)
         axis.set_xlabel("X (mm)")
         axis.set_ylabel("Y (mm)")
@@ -785,6 +791,14 @@ def main() -> None:
     )
     args = parser.parse_args()
     layout_dir = args.input_dir or DEFAULT_LAYOUT_DIR
+    if args.input_dir is None and not layout_dir.is_dir():
+        available_layouts = sorted(
+            (ROOT / "results").glob("contest_input-*.csv.layouts"),
+            key=lambda path: path.stat().st_mtime,
+        )
+        if available_layouts:
+            layout_dir = available_layouts[-1]
+            print(f"Default layout directory missing; using latest available: {display_path(layout_dir)}")
     if not layout_dir.is_dir():
         parser.error(f"input directory does not exist: {layout_dir}")
     if not args.input.is_file():
@@ -803,10 +817,11 @@ def main() -> None:
     except (OSError, json.JSONDecodeError, ValueError) as error:
         parser.error(str(error))
     plot_source = next((result for result in results if result["name"] == "run-4.json"), None)
+    if plot_source is None and results:
+        plot_source = results[0]
+        print(f"Warning: run-4.json not found; comparison plot uses {plot_source['name']} instead.")
     if plot_source is not None:
         plot_comparison(plot_source)
-    else:
-        print("Warning: run-4.json not found; comparison plot was not generated.")
     run1_source_path = args.run1_source
     if run1_source_path is not None:
         if not run1_source_path.is_file():
