@@ -67,10 +67,16 @@ export const layoutFunctions: ServerFunctionSpec[] = [
         | OfficialSolution
         | InternalSolution;
 
-      return inspectLayoutData(instance, solution, {
-        id,
-        label: `${ref.row.inputName} · ${ref.row.solver}`,
-      });
+      return {
+        ...inspectLayoutData(instance, solution, {
+          id,
+          label: `${ref.row.inputName} · ${ref.row.solver}`,
+        }),
+        toolpathSource: {
+          inputJson: inputRaw.replace(/^\uFEFF/, ""),
+          solutionJson: solutionRaw.replace(/^\uFEFF/, ""),
+        },
+      };
     },
   },
   {
@@ -102,7 +108,13 @@ export const layoutFunctions: ServerFunctionSpec[] = [
 
       const label = typeof req.body?.label === "string" ? req.body.label : "Ad-hoc Upload";
       try {
-        return inspectLayoutData(instance, solution, { label });
+        return {
+          ...inspectLayoutData(instance, solution, { label }),
+          toolpathSource: {
+            inputJson: typeof rawInput === "string" ? rawInput : JSON.stringify(rawInput),
+            solutionJson: typeof rawSolution === "string" ? rawSolution : JSON.stringify(rawSolution),
+          },
+        };
       } catch (err) {
         throw new HttpError(
           400,

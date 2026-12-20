@@ -9,7 +9,7 @@ use super::geometry::{
     finite_point, fit_rigid, within_sheet,
 };
 use crate::contest::io::{OfficialPlacement, OfficialSolution, SetId};
-use crate::contest::rules::{GRID_CELL_MM, MAX_CELLS_PER_PIECE};
+use crate::contest::rules::{GRID_CELL_MM, MAX_CELLS_PER_PIECE, Profile};
 use crate::layout::model::{Instance, Placement, Point, Shape, Solution};
 
 #[derive(Clone, Debug, Serialize)]
@@ -47,6 +47,8 @@ pub mod codes {
     pub const OUT_OF_BOUNDS: &str = "out_of_bounds";
     pub const INTERSECTION: &str = "intersection";
     pub const INSUFFICIENT_CLEARANCE: &str = "insufficient_clearance";
+    pub const DEFECT_CONFLICT: &str = "defect_conflict";
+    pub const DISALLOWED_ANGLE: &str = "disallowed_angle";
 }
 
 #[derive(Debug, Serialize)]
@@ -246,6 +248,31 @@ fn inspect<'a>(
 ) -> ValidationReport<'a> {
     let epsilon = instance.profile().epsilon_mm();
     let clearance = instance.profile().clearance_mm();
+    let generic_constraints = instance.profile() == Profile::Generic;
+    let defect_shapes: Vec<_> = if generic_constraints {
+        instance
+            .defects()
+            .unwrap_or_default()
+            .iter()
+            .map(|defect| {
+                let x2 = defect.x + defect.w;
+                let y2 = defect.y + defect.h;
+                let bounds = Bounds {
+                    min: [defect.x, defect.y],
+                    max: [x2, y2],
+                };
+                let shape = PlacedShape::Polygon(vec![
+                    [defect.x, defect.y],
+                    [x2, defect.y],
+                    [x2, y2],
+                    [defect.x, y2],
+                ]);
+                (shape, bounds)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut placed = Vec::new();
     let mut used_length_mm = 0.0_f64;
     let mut implicated = vec![false; sets.len()];
@@ -315,6 +342,35 @@ fn inspect<'a>(
                     "out_of_bounds",
                     format!("piece {id:?} extends outside the sheet"),
                 ));
+            }
+            if generic_constraints
+                && let (Some(allowed), Pose::Internal(placement)) =
+                    (instance.allowed_angles(), pose)
+                && !angle_is_allowed(placement.rotation_deg, allowed)
+            {
+                record(ValidationError::at(
+                    &location,
+                    codes::DISALLOWED_ANGLE,
+                    "piece rotation is not included in allowed_angles",
+                ));
+            }
+            if generic_constraints {
+                for (defect_shape, defect_bounds) in &defect_shapes {
+                    if bounds.clears(*defect_bounds, clearance) {
+                        continue;
+                    }
+                    if !matches!(
+                        shape.separation(defect_shape, clearance),
+                        Ok(Separation::Clear)
+                    ) {
+                        record(ValidationError::at(
+                            &location,
+                            codes::DEFECT_CONFLICT,
+                            "piece overlaps, touches, or is too close to a defect rectangle",
+                        ));
+                        break;
+                    }
+                }
             }
             used_length_mm = used_length_mm.max(bounds.max[0]);
             placed.push(PlacedPiece {
@@ -405,6 +461,17 @@ fn inspect<'a>(
         result,
         diagnostics,
     }
+}
+
+fn angle_is_allowed(angle: f64, allowed_angles: &[f64]) -> bool {
+    if !angle.is_finite() {
+        return false;
+    }
+    let angle = angle.rem_euclid(360.0);
+    allowed_angles.iter().any(|allowed| {
+        let difference = (angle - allowed.rem_euclid(360.0)).abs();
+        difference.min(360.0 - difference) <= 1e-8
+    })
 }
 
 fn position(

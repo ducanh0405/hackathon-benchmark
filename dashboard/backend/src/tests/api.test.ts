@@ -25,6 +25,48 @@ describe("Backend REST API & Rust CLI integration", () => {
     expect(presets.body.presets.length).toBeGreaterThanOrEqual(4);
   });
 
+  it("optimizes CNC rapid moves from inline JSON only", async () => {
+    const response = await request(app)
+      .post("/api/toolpath/optimize")
+      .send({
+        inputJson: JSON.stringify({ L: 10, W: 10, pieces: [{ id: "C", quantity: 1, radius: 1 }] }),
+        solutionJson: JSON.stringify({ placements: [{ set_id: 1, piece_id: "C", center: [5, 5] }] }),
+        format: "official",
+        save: false,
+        inputPath: "C:\\Windows\\System32\\drivers\\etc\\hosts",
+      })
+      .expect(200);
+
+    expect(response.body.original.cut_order).toHaveLength(1);
+    expect(response.body.original.rapid_segments).toHaveLength(0);
+    expect(response.body.twoOpt.inter_piece_rapid_mm).toBe(0);
+    const saved = await request(app)
+      .post("/api/toolpath/optimize")
+      .send({
+        inputJson: JSON.stringify({ L: 10, W: 10, name: "api-toolpath-test.json", pieces: [{ id: "C", radius: 1 }] }),
+        solutionJson: JSON.stringify({ placements: [{ set_id: 1, piece_id: "C", center: [5, 5] }] }),
+        format: "official",
+        save: true,
+      })
+      .expect(200);
+    try {
+      expect(saved.body.outputPath).toContain("toolpath");
+      expect(fs.existsSync(saved.body.outputPath)).toBe(true);
+      const savedFile = await request(app)
+        .get(`/api/toolpath/files/${encodeURIComponent(path.basename(saved.body.outputPath))}`)
+        .expect(200);
+      expect(savedFile.body.outputPath).toBe(saved.body.outputPath);
+    } finally {
+      if (typeof saved.body.outputPath === "string" && fs.existsSync(saved.body.outputPath)) {
+        fs.rmSync(saved.body.outputPath);
+      }
+    }
+    await request(app)
+      .post("/api/toolpath/optimize")
+      .send({ inputJson: "{}", solutionJson: "{}", format: "anything" })
+      .expect(400);
+  });
+
   it("loads smoke CSV sources, runs, and lazy-loads a 2D layout", async () => {
     const runsRes = await request(app).get("/api/runs").expect(200);
     expect(runsRes.body.sources.length).toBeGreaterThan(0);
@@ -198,6 +240,39 @@ describe("Backend REST API & Rust CLI integration", () => {
     await request(app)
       .post("/api/layouts/inspect")
       .send({ inputJson: { L: 6000, W: 1500 }, solutionJson: {} })
+      .expect(400);
+  });
+
+  it("validates generic defects against each input sheet before starting a benchmark", async () => {
+    const inputPath = path.join(paths.examplesDir, "contest_input.json");
+    const original = fs.readFileSync(inputPath, "utf8");
+    const response = await request(app)
+      .post("/api/bench/run")
+      .send({
+        inputPath,
+        solvers: ["shelf"],
+        profile: "generic",
+        timeLimitMs: 3000,
+        safetyOverheadMs: 200,
+        seed: 42,
+        defects: [{ x: 5999, y: 0, w: 2, h: 1 }],
+      })
+      .expect(400);
+
+    expect(response.body.error).toMatch(/sheet bounds/);
+    expect(fs.readFileSync(inputPath, "utf8")).toBe(original);
+
+    await request(app)
+      .post("/api/bench/run")
+      .send({
+        inputPath,
+        solvers: ["shelf"],
+        profile: "contest",
+        timeLimitMs: 3000,
+        safetyOverheadMs: 200,
+        seed: 42,
+        allowed_angles: [0, 180],
+      })
       .expect(400);
   });
 });

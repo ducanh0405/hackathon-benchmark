@@ -88,6 +88,45 @@ export function validateBenchRequest(req: BenchJobRequest): string | null {
   if (req.profile !== "contest" && req.profile !== "generic") {
     return "profile must be 'contest' or 'generic'";
   }
+  if (req.toolpath !== undefined) {
+    if (!req.toolpath || typeof req.toolpath.enabled !== "boolean") {
+      return "toolpath.enabled must be a boolean";
+    }
+    if (req.toolpath.home !== undefined &&
+      (!Array.isArray(req.toolpath.home) || req.toolpath.home.length !== 2 || !req.toolpath.home.every(Number.isFinite))) {
+      return "toolpath.home must be [x, y] with finite coordinates";
+    }
+  }
+  const hasConstraintOptions = req.allowed_angles !== undefined || req.defects !== undefined;
+  if (req.profile === "contest" && hasConstraintOptions) {
+    return "allowed_angles and defects require the generic profile";
+  }
+  if (
+    req.allowed_angles !== undefined &&
+    (!Array.isArray(req.allowed_angles) ||
+      req.allowed_angles.length === 0 ||
+      req.allowed_angles.some((angle) => !Number.isFinite(angle)))
+  ) {
+    return "allowed_angles must be a non-empty array of finite numbers";
+  }
+  if (
+    req.defects !== undefined &&
+    (!Array.isArray(req.defects) ||
+      req.defects.some(
+        (defect) =>
+          !defect ||
+          !Number.isFinite(defect.x) ||
+          !Number.isFinite(defect.y) ||
+          !Number.isFinite(defect.w) ||
+          !Number.isFinite(defect.h) ||
+          defect.x < 0 ||
+          defect.y < 0 ||
+          defect.w <= 0 ||
+          defect.h <= 0,
+      ))
+  ) {
+    return "Each defect must have finite x/y >= 0 and finite w/h > 0";
+  }
   if (
     !Array.isArray(req.solvers) ||
     req.solvers.length === 0 ||

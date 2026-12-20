@@ -1,13 +1,14 @@
 use std::time::Instant;
 
 use crate::benchmark::solver::{SolveError, SolveOptions, Solver};
+use crate::contest::rules::Profile;
 use crate::layout::model::{Instance, PlacedSet, Placement, Point, Shape, Solution};
 use crate::validation::geometry::{Bounds, PlacedShape, within_sheet};
 
 use super::common::{
     CARDINAL_ANGLES, DEADLINE_GUARD, FINE_ANGLES, Orientation, PieceSpec, Rng, SOLVER_GAP_MM,
-    anchor_for_box_origin, build_placed_shape, expand_set_specs, make_placement,
-    pack_incremental_sets, past_deadline, upper_bound_sets,
+    anchor_for_box_origin, build_placed_shape, make_placement, pack_incremental_sets,
+    past_deadline, piece_area, piece_orientations, upper_bound_sets,
 };
 
 /// Active strip window behind `max_x` kept open for nesting into concavities.
@@ -23,11 +24,34 @@ struct BlfState {
 }
 
 impl BlfState {
-    fn new(sheet_l: f64, sheet_w: f64) -> Self {
+    fn new(instance: &Instance) -> Self {
+        let placed = if instance.profile() == Profile::Generic {
+            instance
+                .defects()
+                .unwrap_or_default()
+                .iter()
+                .map(|defect| {
+                    let max = [defect.x + defect.w, defect.y + defect.h];
+                    let shape = PlacedShape::Polygon(vec![
+                        [defect.x, defect.y],
+                        [max[0], defect.y],
+                        max,
+                        [defect.x, max[1]],
+                    ]);
+                    let bounds = Bounds {
+                        min: [defect.x, defect.y],
+                        max,
+                    };
+                    (shape, bounds)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Self {
-            sheet_l,
-            sheet_w,
-            placed: Vec::new(),
+            sheet_l: instance.length_mm(),
+            sheet_w: instance.width_mm(),
+            placed,
             max_x: 0.0,
         }
     }
@@ -368,7 +392,7 @@ fn run_blf_ordering(
     deadline: Instant,
     publish: &mut dyn FnMut(&Solution),
 ) -> Solution {
-    let mut state = BlfState::new(instance.length_mm(), instance.width_mm());
+    let mut state = BlfState::new(instance);
     pack_incremental_sets(instance, deadline, publish, |dl| {
         let mut trial = state.clone();
         let mut placements: Vec<Placement> = Vec::with_capacity(specs.len());
@@ -382,6 +406,45 @@ fn run_blf_ordering(
         state = trial;
         Some(PlacedSet { placements })
     })
+}
+
+fn blf_specs<'a>(instance: &'a Instance, defaults: &[f64]) -> Vec<PieceSpec<'a>> {
+    let constrained_angles = if instance.profile() == Profile::Generic {
+        instance.allowed_angles()
+    } else {
+        None
+    };
+    let angles = constrained_angles.unwrap_or(defaults);
+    let mut specs = Vec::new();
+    for (piece_idx, piece) in instance.pieces().iter().enumerate() {
+        let mut orientations = piece_orientations(piece, angles);
+        if constrained_angles.is_some() && matches!(&piece.shape, Shape::Circle(_)) {
+            orientations = angles
+                .first()
+                .and_then(|angle| {
+                    orientations.first().cloned().map(|mut orientation| {
+                        orientation.angle_deg = *angle;
+                        orientation
+                    })
+                })
+                .into_iter()
+                .collect();
+        }
+        for _ in 0..piece.quantity {
+            specs.push(PieceSpec {
+                piece_idx,
+                piece,
+                area: piece_area(piece),
+                orientations: orientations.clone(),
+            });
+        }
+    }
+    specs.sort_by(|a, b| {
+        b.area
+            .total_cmp(&a.area)
+            .then_with(|| a.piece.id.cmp(&b.piece.id))
+    });
+    specs
 }
 
 pub(crate) fn solution_used_length(instance: &Instance, solution: &Solution) -> f64 {
@@ -421,7 +484,7 @@ impl Solver for BlfSolver {
         options: SolveOptions,
         publish: &mut dyn FnMut(&Solution),
     ) -> Result<Solution, SolveError> {
-        let specs = expand_set_specs(instance, &CARDINAL_ANGLES);
+        let specs = blf_specs(instance, &CARDINAL_ANGLES);
         Ok(run_blf_ordering(
             instance,
             &specs,
@@ -474,7 +537,13 @@ impl Solver for BlfMultiStartSolver {
         if upper == 0 || past_deadline(options.deadline) {
             return Ok(Solution::default());
         }
-        let base_cardinal = expand_set_specs(instance, &CARDINAL_ANGLES);
+        let base_cardinal = blf_specs(instance, &CARDINAL_ANGLES);
+        if base_cardinal
+            .iter()
+            .any(|spec| spec.orientations.is_empty())
+        {
+            return Ok(Solution::default());
+        }
         let mut best: Option<(usize, f64, Solution)> = None;
 
         // Pass 1: area-descending, 4 cardinal angles, with the full deadline.
@@ -487,7 +556,7 @@ impl Solver for BlfMultiStartSolver {
             return Ok(best.map_or_else(Solution::default, |(_, _, s)| s));
         }
 
-        let base_fine = expand_set_specs(instance, &FINE_ANGLES);
+        let base_fine = blf_specs(instance, &FINE_ANGLES);
         let mut by_height = base_fine.clone();
         by_height.sort_by(|a, b| {
             let ha = a.orientations[0].height;

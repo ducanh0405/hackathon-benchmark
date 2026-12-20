@@ -70,6 +70,39 @@ fn all_registered_solvers_produce_valid_roundtrip_solutions_on_mixed_contest_inp
 }
 
 #[test]
+fn blf_respects_generic_allowed_angles_and_defects() {
+    let json = r#"{
+        "L": 10,
+        "W": 5,
+        "allowed_angles": [90],
+        "defects": [{"x": 0, "y": 0, "w": 2, "h": 2}],
+        "pieces": [{"id": "square", "quantity": 1, "vertices": [[0,0],[2,0],[2,2],[0,2]]}]
+    }"#;
+    let instance =
+        parse_instance_with_profile(Path::new("generic.json"), json, Profile::Generic).unwrap();
+    let mut solver = gltech_rust_check::solvers::BlfSolver;
+    let solution = solver
+        .solve(
+            &instance,
+            SolveOptions {
+                seed: 1,
+                deadline: Instant::now() + Duration::from_secs(2),
+            },
+        )
+        .unwrap();
+
+    assert!(!solution.sets.is_empty());
+    assert!(
+        solution
+            .sets
+            .iter()
+            .flat_map(|set| &set.placements)
+            .all(|placement| (placement.rotation_deg - 90.0).abs() < 1e-8)
+    );
+    gltech_rust_check::validate::validate(&instance, &solution).unwrap();
+}
+
+#[test]
 fn blf_nests_inside_concave_l_shape_better_than_or_equal_to_aabb_baselines() {
     // Two interlocking L-shapes in a tight strip where AABB baselines waste the inner corner.
     let json = r#"{

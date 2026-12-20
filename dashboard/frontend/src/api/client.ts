@@ -7,6 +7,8 @@ import type {
   RunPreset,
   RunsResponse,
   SourceDescriptor,
+  ToolpathOptimizationRequest,
+  ToolpathResult,
 } from "@gltech/shared";
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -107,6 +109,16 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }),
+
+  optimizeToolpath: (payload: ToolpathOptimizationRequest) =>
+    requestJson<ToolpathResult>("/api/toolpath/optimize", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  getSavedToolpath: (filename: string) =>
+    requestJson<ToolpathResult>(`/api/toolpath/files/${encodeURIComponent(filename)}`),
 
   jobs: () =>
     requestJson<{ activeJobId: string | null; jobs: BenchJobSnapshot[] }>("/api/bench/jobs"),

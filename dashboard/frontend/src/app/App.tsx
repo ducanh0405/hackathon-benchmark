@@ -53,6 +53,12 @@ export function App() {
 
   const [activeLayoutId, setActiveLayoutId] = useState<string | null>(null);
   const [compareLayoutId, setCompareLayoutId] = useState<string | null>(null);
+  const [toolpathOpenRequest, setToolpathOpenRequest] = useState<{
+    requestId: number;
+    outputPath: string;
+    home: [number, number];
+  } | null>(null);
+  const toolpathOpenRequestRef = useRef(0);
   const [runnerBusy, setRunnerBusy] = useState(false);
   const [runnerMounted, setRunnerMounted] = useState(() => initialParams?.get("tab") === "runner");
 
@@ -158,7 +164,10 @@ export function App() {
     setTab("results");
   };
 
-  const handleOpenInspectorFromRunner = async (sourceId: string | null) => {
+  const handleOpenInspectorFromRunner = async (
+    sourceId: string | null,
+    toolpath?: { layoutId?: string; outputPath: string; home: [number, number] },
+  ) => {
     runsAbortRef.current?.abort();
     const controller = new AbortController();
     runsAbortRef.current = controller;
@@ -178,14 +187,23 @@ export function App() {
       setRows(res.rows);
       setRanking(res.ranking);
 
+      const requestedRow = toolpath?.layoutId
+        ? res.rows.find((row) => row.layoutId === toolpath.layoutId || row.incumbentLayoutId === toolpath.layoutId)
+        : null;
       const bestRow =
         res.rows
           .filter((r) => (r.layoutId ?? r.incumbentLayoutId) !== null)
           .sort((a, b) => (b.completeSets ?? 0) - (a.completeSets ?? 0))[0] ?? null;
 
-      if (bestRow) {
-        setActiveLayoutId(bestRow.layoutId ?? bestRow.incumbentLayoutId);
+      const selectedRow = requestedRow ?? bestRow;
+      if (selectedRow) {
+        setActiveLayoutId(requestedRow && toolpath?.layoutId
+          ? toolpath.layoutId
+          : selectedRow.layoutId ?? selectedRow.incumbentLayoutId);
         setCompareLayoutId(null);
+      }
+      if (toolpath) {
+        setToolpathOpenRequest({ ...toolpath, requestId: ++toolpathOpenRequestRef.current });
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
@@ -330,6 +348,10 @@ export function App() {
               onClearCompare={() => setCompareLayoutId(null)}
               onGoToRunner={() => setTab("runner")}
               darkMode={darkMode}
+              toolpathOpenRequest={toolpathOpenRequest}
+              onToolpathOpenHandled={(requestId) => {
+                setToolpathOpenRequest((current) => current?.requestId === requestId ? null : current);
+              }}
             />
           </Suspense>
         )}

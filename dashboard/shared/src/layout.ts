@@ -14,10 +14,19 @@ export interface InputPieceCircle {
 
 export type InputPieceType = InputPiecePolygon | InputPieceCircle;
 
+export interface DefectRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export interface InputInstance {
   L: number;
   W: number;
   pieces: InputPieceType[];
+  allowed_angles?: number[];
+  defects?: DefectRect[];
 }
 
 export interface OfficialPlacementPolygon {
@@ -114,4 +123,5 @@ export interface InspectedLayout {
   pieceCatalog: PieceCatalogItem[];
   pieces: NormalizedPiece[];
   warnings: GapWarning[];
+  toolpathSource?: import("./toolpath.js").ToolpathSource;
 }

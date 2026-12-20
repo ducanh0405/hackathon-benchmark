@@ -1,8 +1,9 @@
-import type { InspectedLayout, NormalizedPiece } from "@gltech/shared";
+import type { DefectRect, InspectedLayout, NormalizedPiece, ToolpathRoute } from "@gltech/shared";
 import { useEffect, useRef, useState } from "react";
 import {
   fitViewportToSheet,
   hitTestPiece,
+  screenToWorld,
   type SheetViewport,
   worldToScreen,
   zoomViewportAroundPoint,
@@ -43,6 +44,41 @@ export interface NestingCanvasProps {
   autoFit?: boolean;
   canvasRefOut?: React.RefObject<HTMLCanvasElement | null>;
   darkMode: boolean;
+  defects?: DefectRect[];
+  drawDefects?: boolean;
+  onAddDefect?: (defect: DefectRect) => void;
+  toolpathRoute?: ToolpathRoute | null;
+  toolpathHome?: [number, number];
+}
+
+function drawDefect(ctx: CanvasRenderingContext2D, viewport: SheetViewport, defect: DefectRect) {
+  const [left, top] = worldToScreen([defect.x, defect.y + defect.h], viewport);
+  const [right, bottom] = worldToScreen([defect.x + defect.w, defect.y], viewport);
+  const width = right - left;
+  const height = bottom - top;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(left, top, width, height);
+  ctx.clip();
+  ctx.fillStyle = "rgba(248, 113, 113, 0.24)";
+  ctx.fillRect(left, top, width, height);
+  ctx.strokeStyle = "rgba(220, 38, 38, 0.75)";
+  ctx.lineWidth = 1;
+  for (let x = left - height; x < right; x += 8) {
+    ctx.beginPath();
+    ctx.moveTo(x, bottom);
+    ctx.lineTo(x + height, top);
+    ctx.stroke();
+  }
+  ctx.restore();
+  ctx.strokeStyle = "#DC2626";
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(left, top, width, height);
+}
+
+function clampPointToSheet(point: [number, number], sheetL: number, sheetW: number): [number, number] {
+  return [Math.max(0, Math.min(sheetL, point[0])), Math.max(0, Math.min(sheetW, point[1]))];
 }
 
 export function NestingCanvas({
@@ -58,11 +94,22 @@ export function NestingCanvas({
   autoFit = true,
   canvasRefOut,
   darkMode,
+  defects = [],
+  drawDefects = false,
+  onAddDefect,
+  toolpathRoute = null,
+  toolpathHome = [0, 0],
 }: NestingCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const internalCanvasRef = useRef<HTMLCanvasElement>(null);
   const canvasRef = canvasRefOut ?? internalCanvasRef;
   const [hoveredPieceIndex, setHoveredPieceIndex] = useState<number | null>(null);
+  const [draftDefect, setDraftDefect] = useState<DefectRect | null>(null);
+  const drawingRef = useRef<{
+    pointerId: number;
+    start: [number, number];
+    viewport: SheetViewport;
+  } | null>(null);
   const [hoverInfo, setHoverInfo] = useState<{
     piece: NormalizedPiece | null;
     worldX: number;
@@ -95,6 +142,10 @@ export function NestingCanvas({
     const canvas = canvasRef.current;
     if (!canvas) return;
     const onWheel = (e: WheelEvent) => {
+      if (drawingRef.current) {
+        e.preventDefault();
+        return;
+      }
       const { viewport: vp, onViewportChange: change } = wheelStateRef.current;
       if (!vp) return;
       e.preventDefault();
@@ -189,6 +240,9 @@ export function NestingCanvas({
       ctx.restore();
     }
 
+    for (const defect of defects) drawDefect(ctx, viewport, defect);
+    if (draftDefect) drawDefect(ctx, viewport, draftDefect);
+
     if (layout.usedLengthMm > 0 && layout.usedLengthMm < layout.sheetL) {
       const [usedX] = worldToScreen([layout.usedLengthMm, 0], viewport);
       const visLeft = Math.max(0, usedX);
@@ -267,6 +321,97 @@ export function NestingCanvas({
         ctx.lineWidth = isHovered ? 1.8 : 0.9;
         ctx.stroke();
       }
+    }
+
+    if (toolpathRoute) {
+      ctx.save();
+      ctx.strokeStyle = "#E11D48";
+      ctx.fillStyle = "#F59E0B";
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash([7, 5]);
+      if (toolpathRoute.start_point) {
+        const home = worldToScreen(toolpathHome, viewport);
+        const start = worldToScreen([toolpathRoute.start_point.x, toolpathRoute.start_point.y], viewport);
+        ctx.strokeStyle = "#16A34A";
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath(); ctx.moveTo(home[0], home[1]); ctx.lineTo(start[0], start[1]); ctx.stroke();
+        const angle = Math.atan2(start[1] - home[1], start[0] - home[0]);
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(start[0], start[1]);
+        ctx.lineTo(start[0] - 7 * Math.cos(angle - Math.PI / 6), start[1] - 7 * Math.sin(angle - Math.PI / 6));
+        ctx.moveTo(start[0], start[1]);
+        ctx.lineTo(start[0] - 7 * Math.cos(angle + Math.PI / 6), start[1] - 7 * Math.sin(angle + Math.PI / 6));
+        ctx.stroke();
+      }
+      ctx.strokeStyle = "#E11D48";
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash([7, 5]);
+      const routePoints: [number, number][] = toolpathRoute.start_point
+        ? [[toolpathRoute.start_point.x, toolpathRoute.start_point.y],
+          ...toolpathRoute.rapid_segments.map((segment) => segment.to)]
+        : [];
+      if (routePoints.length > 1) {
+        ctx.beginPath();
+        const first = worldToScreen(routePoints[0], viewport);
+        ctx.moveTo(first[0], first[1]);
+        for (const point of routePoints.slice(1)) {
+          const [x, y] = worldToScreen(point, viewport);
+          ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+      }
+      for (const move of toolpathRoute.rapid_segments) {
+        const start = worldToScreen(move.from, viewport);
+        const end = worldToScreen(move.to, viewport);
+        const angle = Math.atan2(end[1] - start[1], end[0] - start[0]);
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(end[0], end[1]);
+        ctx.lineTo(end[0] - 7 * Math.cos(angle - Math.PI / 6), end[1] - 7 * Math.sin(angle - Math.PI / 6));
+        ctx.moveTo(end[0], end[1]);
+        ctx.lineTo(end[0] - 7 * Math.cos(angle + Math.PI / 6), end[1] - 7 * Math.sin(angle + Math.PI / 6));
+        ctx.stroke();
+      }
+      if (toolpathRoute.cut_order.length <= 100) {
+        ctx.fillStyle = darkMode ? "#FDE68A" : "#92400E";
+        ctx.font = '600 9px "JetBrains Mono", Consolas, monospace';
+        routePoints.forEach((point, index) => {
+          const [x, y] = worldToScreen(point, viewport);
+          ctx.fillText(String(index + 1), x + 5, y - 5);
+        });
+      }
+      if (toolpathRoute.start_point) {
+        const [sx, sy] = worldToScreen([toolpathRoute.start_point.x, toolpathRoute.start_point.y], viewport);
+        ctx.setLineDash([]);
+        ctx.fillStyle = "#16A34A";
+        ctx.strokeStyle = "#14532D";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        for (let i = 0; i < 10; i++) {
+          const radius = i % 2 === 0 ? 10 : 4.5;
+          const angle = -Math.PI / 2 + i * Math.PI / 5;
+          const x = sx + radius * Math.cos(angle); const y = sy + radius * Math.sin(angle);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.closePath(); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = "#166534";
+        ctx.font = '700 11px "JetBrains Mono", Consolas, monospace';
+        ctx.fillText("Start", sx + 11, sy - 8);
+      }
+      if (toolpathRoute.end_point) {
+        const [ex, ey] = worldToScreen([toolpathRoute.end_point.x, toolpathRoute.end_point.y], viewport);
+        ctx.fillStyle = "#DC2626";
+        ctx.strokeStyle = "#7F1D1D";
+        ctx.lineWidth = 1.5;
+        ctx.fillRect(ex - 5, ey - 5, 10, 10);
+        ctx.strokeRect(ex - 5, ey - 5, 10, 10);
+        ctx.fillStyle = "#991B1B";
+        ctx.font = '700 11px "JetBrains Mono", Consolas, monospace';
+        ctx.fillText("End", ex + 8, ey - 7);
+      }
+      ctx.restore();
     }
 
     ctx.strokeStyle = sheetStroke;
@@ -359,6 +504,9 @@ export function NestingCanvas({
     hiddenSets,
     selectedPieceIndex,
     hoveredPieceIndex,
+    defects,
+    draftDefect,
+    toolpathRoute,
     darkMode,
     canvasRef,
   ]);
@@ -367,10 +515,11 @@ export function NestingCanvas({
     <div ref={containerRef} className="relative h-full w-full select-none overflow-hidden">
       <canvas
         ref={canvasRef}
-        className="block h-full w-full touch-none cursor-grab active:cursor-grabbing"
+        className={`block h-full w-full touch-none ${drawDefects ? "cursor-crosshair" : "cursor-grab active:cursor-grabbing"}`}
         onPointerDown={(e) => {
           if (!viewport) return;
           if (e.pointerType === "mouse" && e.button !== 0) return;
+          if (drawingRef.current) return;
           try {
             e.currentTarget.setPointerCapture?.(e.pointerId);
           } catch {
@@ -379,6 +528,16 @@ export function NestingCanvas({
           const rect = e.currentTarget.getBoundingClientRect();
           const sx = e.clientX - rect.left;
           const sy = e.clientY - rect.top;
+          if (drawDefects) {
+            const start = clampPointToSheet(
+              screenToWorld([sx, sy], viewport),
+              layout.sheetL,
+              layout.sheetW,
+            );
+            drawingRef.current = { pointerId: e.pointerId, start, viewport };
+            setDraftDefect({ x: start[0], y: start[1], w: 0, h: 0 });
+            return;
+          }
           pointersRef.current.set(e.pointerId, { x: sx, y: sy });
 
           if (pointersRef.current.size === 1) {
@@ -403,6 +562,22 @@ export function NestingCanvas({
           const rect = e.currentTarget.getBoundingClientRect();
           const sx = e.clientX - rect.left;
           const sy = e.clientY - rect.top;
+
+          if (drawingRef.current?.pointerId === e.pointerId) {
+            const { start, viewport: drawingViewport } = drawingRef.current;
+            const end = clampPointToSheet(
+              screenToWorld([sx, sy], drawingViewport),
+              layout.sheetL,
+              layout.sheetW,
+            );
+            setDraftDefect({
+              x: Math.min(start[0], end[0]),
+              y: Math.min(start[1], end[1]),
+              w: Math.abs(end[0] - start[0]),
+              h: Math.abs(end[1] - start[1]),
+            });
+            return;
+          }
 
           if (pointersRef.current.has(e.pointerId)) {
             pointersRef.current.set(e.pointerId, { x: sx, y: sy });
@@ -445,6 +620,30 @@ export function NestingCanvas({
           }
         }}
         onPointerUp={(e) => {
+          if (drawingRef.current?.pointerId === e.pointerId) {
+            const rect = e.currentTarget.getBoundingClientRect();
+            const { start, viewport: drawingViewport } = drawingRef.current;
+            const end = clampPointToSheet(
+              screenToWorld([e.clientX - rect.left, e.clientY - rect.top], drawingViewport),
+              layout.sheetL,
+              layout.sheetW,
+            );
+            const defect = {
+              x: Math.min(start[0], end[0]),
+              y: Math.min(start[1], end[1]),
+              w: Math.abs(end[0] - start[0]),
+              h: Math.abs(end[1] - start[1]),
+            };
+            drawingRef.current = null;
+            setDraftDefect(null);
+            if (defect.w > 0 && defect.h > 0) onAddDefect?.(defect);
+            try {
+              e.currentTarget.releasePointerCapture?.(e.pointerId);
+            } catch {
+              // Ignore when pointer capture was not active.
+            }
+            return;
+          }
           pointersRef.current.delete(e.pointerId);
           try {
             e.currentTarget.releasePointerCapture?.(e.pointerId);
@@ -468,6 +667,8 @@ export function NestingCanvas({
           onSelectPiece(hitTestPiece(worldPt, layout.pieces, hiddenSets));
         }}
         onPointerCancel={(e) => {
+          drawingRef.current = null;
+          setDraftDefect(null);
           pointersRef.current.delete(e.pointerId);
           dragRef.current.active = false;
           pinchDistRef.current = null;
